@@ -1331,7 +1331,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     if vresp.hovered() {
         let scroll = super::autoscroll::wheel_y(ui);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            app.audio.set_volume((vol + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0));
         }
     }
     if vresp.clicked() {
@@ -2039,7 +2039,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
         let scroll = if zresp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
         if scroll != 0.0 {
-            let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
+            let vol = (app.audio.volume() + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0);
             app.audio.set_volume(vol);
             app.mini.volume_at = now + theme::secs(1.2);
         }
@@ -2519,7 +2519,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
         let half = g.size().x / 2.0 + 6.0;
         let x = p.x.clamp(r.left() + half + 2.0, r.right() - half - 2.0);
         let bg = Rect::from_center_size(pos2(x, line.top() - 13.0), g.size() + vec2(12.0, 5.0));
-        ui.painter().rect_filled(bg, 5.0, theme::shade(0.8).gamma_multiply(h));
+        ui.painter().rect_filled(bg, theme::menu_radius() as f32, theme::shade(0.8).gamma_multiply(h));
         ui.painter().galley(bg.min + vec2(6.0, 2.5), g, Color32::WHITE.gamma_multiply(h));
     }
     if total > 0.0

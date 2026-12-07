@@ -651,6 +651,7 @@ fn set_control(app: &mut App, on: bool, queue: bool) {
 fn apply_state(app: &mut App, state: RoomState, at: Instant) {
     let tick = Tick { vid: state.vid.clone(), pos: state.pos, playing: state.playing };
     app.queue_source = None;
+    app.queue_list = None;
     app.queue.fill = None;
     // The host's queue, in the host's order.
     app.queue.clear_shuffle();
@@ -802,7 +803,7 @@ pub fn guest_action(app: &mut App, a: Action) -> Option<Action> {
         Action::PlayNext(t) => request(app, Cmd::Next { track: t }),
         Action::PlayCollection(..) | Action::QueueCollection(..) | Action::Shuffle(_) => app.toast(crate::tr!("jam-add-one")),
         Action::QueueJump(i) => request(app, Cmd::Jump { index: i }),
-        Action::QueueRemove(_) => app.toast(crate::tr!("jam-host-only-queue")),
+        Action::QueueRemove(_) | Action::QueueNext(_) => app.toast(crate::tr!("jam-host-only-queue")),
         Action::QueueClear => app.toast(crate::tr!("jam-host-only-queue")),
         Action::QueueMove { .. } => app.toast(crate::tr!("jam-host-only-queue")),
         Action::Seek(secs) => request(app, Cmd::Seek { pos: (secs.max(0.0) * 1000.0) as u64 }),
@@ -842,7 +843,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
         let hint = app.account_name.clone().unwrap_or_else(|| crate::tr!("jam-guest").to_owned());
         setting_row(ui, crate::tr!("jam-name"), Some(crate::tr!("jam-name-desc")), |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
-            ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+            ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
             let inner = rect.shrink2(vec2(12.0, 4.0));
             ui.put(
                 inner,
@@ -873,7 +874,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             join_now |= pill(ui, crate::tr!("jam-join-button"), None, true).clicked();
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-            ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+            ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
             let inner = rect.shrink2(vec2(14.0, 4.0));
             let edit = ui.put(
                 inner,
