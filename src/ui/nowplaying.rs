@@ -690,23 +690,34 @@ pub(super) fn quality_badge_width(app: &App, ui: &Ui, track: &crate::model::Trac
     badge_info(app.quality_badge, app.stream_info_for(&track.id)).and_then(|i| i.short()).map(|l| quality_pill_size(ui, &l, true).x)
 }
 
+/// The compact quality pill beside a song's name, its top left at `at`: drawn for Now
+/// playing's dark backdrop (`dark`) or the glass of the player bar and the mini player.
+/// Returns the pill's response and stream info so callers can attach a click action or popup.
+pub(super) fn quality_badge_pill(app: &App, ui: &mut Ui, at: egui::Pos2, track: &crate::model::Track, dark: bool) -> Option<(egui::Response, crate::quality::StreamInfo)> {
+    let info = badge_info(app.quality_badge, app.stream_info_for(&track.id))?;
+    let label = info.short()?;
+    let rect = Rect::from_min_size(at, quality_pill_size(ui, &label, true));
+    let resp = named(ui.interact(rect, ui.scope_id().with("quality-badge"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    paint_pill(ui, rect, &resp, &label, quality_pill_font(true).0, dark);
+    Some((resp, info))
+}
+
 /// The pill beside a song's name, its top left at `at`: the compact size, drawn for Now
 /// playing's dark backdrop (`dark`) or the glass of the player bar and the mini player.
 /// A click opens the playing song's Song info, as the header's does: the listed track can be
 /// a different upload.
 pub(super) fn quality_badge_at(app: &mut App, ui: &mut Ui, at: egui::Pos2, track: &crate::model::Track, dark: bool) {
-    let Some(info) = badge_info(app.quality_badge, app.stream_info_for(&track.id)) else { return };
-    let Some(label) = info.short() else { return };
-    let rect = Rect::from_min_size(at, quality_pill_size(ui, &label, true));
-    let resp = named(ui.interact(rect, ui.scope_id().with("quality-badge"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
-    paint_pill(ui, rect, &resp, &label, quality_pill_font(true).0, dark);
-    let details = [info.full(), Some(info.origin_label())].into_iter().flatten().collect::<Vec<_>>().join("\n");
-    let resp = resp.on_hover_text(format!("{details}\n{}", crate::tr!("ui-audio-more")));
-    if resp.clicked()
-        && let Some(t) = app.playing_track().cloned()
-    {
-        app.actions.push(Action::SongInfo(t));
-    }
+    let Some((resp, info)) = quality_badge_pill(app, ui, at, track, dark) else { return };
+    let resp = resp.on_hover_text(crate::tr!("player-audio-details"));
+    super::widgets::menu_popup(&resp).show(|ui| {
+        super::shell::stream_details(
+            ui,
+            &info,
+            app.audio.status.mixer_rate().map(|rate| rate.get()),
+            app.audio.status.output_rate(),
+            app.headroom,
+        );
+    });
 }
 
 /// Where now playing's side panel is in sliding in or out.

@@ -746,7 +746,7 @@ impl App {
     /// The song still loading doesn't start: it waits at `at`, for Play.
     fn call_off_loading(&mut self, at: Duration) {
         self.generation = self.alloc_generation();
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.want_generation(self.generation);
         self.audio.send(AudioCmd::StopAt(at));
         self.seek_drag = None;
         self.resume_counts = at.is_zero();
@@ -1108,7 +1108,7 @@ impl App {
         {
             *g = self.generation;
         }
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.want_generation(self.generation);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
@@ -1128,7 +1128,7 @@ impl App {
             None if handoff || carry => AudioCmd::Handoff,
             None => AudioCmd::Stop,
         });
-        self.song_sound.crossfading_into = (handoff && self.crossfade).then_some(self.generation);
+        self.song_sound.crossfading_into = (handoff && self.crossfade_active()).then_some(self.generation);
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.starting_at = from;
@@ -1385,14 +1385,23 @@ impl App {
 
     /// Speed, transpose, reverb or bass moved off normal.
     pub(super) fn tempo_changed(&self) -> bool {
-        (self.speed - 1.0).abs() > 0.001 || self.transpose != 0 || self.reverb > 0 || self.bass > 0
+        !self.bypass_effects && ((self.speed - 1.0).abs() > 0.001 || self.transpose != 0 || self.reverb > 0 || self.bass > 0)
+    }
+
+    pub(super) fn crossfade_active(&self) -> bool {
+        self.crossfade && !self.bypass_effects
+    }
+
+    pub(super) fn apply_bypass_effects(&mut self) {
+        self.audio.set_bypass_effects(self.bypass_effects);
+        self.set_crossfade();
     }
 
     pub(crate) fn set_crossfade(&mut self) {
-        if self.crossfade {
+        if self.crossfade_active() {
             self.clear_staged();
         }
-        self.audio.set_crossfade(if self.crossfade { self.crossfade_secs } else { 0 });
+        self.audio.set_crossfade(if self.crossfade_active() { self.crossfade_secs } else { 0 });
     }
 
     pub(crate) fn set_gapless(&mut self) {
@@ -1414,7 +1423,7 @@ impl App {
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
     pub(super) fn stage_next(&mut self, after: u64) {
-        if after != self.generation || !self.gapless || self.crossfade || self.jam.guest() || !self.audio.status.started(after) {
+        if after != self.generation || !self.gapless || self.crossfade_active() || self.jam.guest() || !self.audio.status.started(after) {
             return;
         }
         // A-B repeat goes back before the end: no next song to fetch on every pass.
@@ -1460,7 +1469,7 @@ impl App {
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
         let matches = self.gapless
-            && !self.crossfade
+            && !self.crossfade_active()
             && !self.jam.guest()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
@@ -1475,7 +1484,7 @@ impl App {
     /// Stop an already-started gapless track that has no queue slot to advance into.
     fn stop_untracked_gapless(&mut self) {
         self.generation = self.alloc_generation();
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.want_generation(self.generation);
         self.audio.send(AudioCmd::Stop);
         if !self.jam.guest() {
             self.park_at_start();
@@ -1861,7 +1870,7 @@ impl App {
             self.left_from = None;
             self.clear_staged();
             self.generation = self.alloc_generation();
-            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+            self.audio.status.want_generation(self.generation);
             self.audio.send(AudioCmd::Stop);
             self.buffering = false;
             self.seek_drag = None;
@@ -2038,7 +2047,7 @@ mod tests {
     #[test]
     fn a_jam_reopens_only_a_sources_file() {
         use crate::quality::{Codec, Origin, StreamInfo};
-        let info = |origin| StreamInfo { codec: Codec::Flac, itag: None, kbps: None, bit_depth: Some(16), sample_rate: Some(44_100), origin };
+        let info = |origin| StreamInfo { bit_depth: Some(16), sample_rate: Some(44_100), ..StreamInfo::new(Codec::Flac, None, None, origin) };
         assert!(from_source(Some(&info(Origin::Source { name: "My server".into() }))));
         assert!(!from_source(Some(&info(Origin::Stream))));
         assert!(!from_source(Some(&info(Origin::Downloaded { ext: "flac".into() }))));

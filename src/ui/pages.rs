@@ -3271,6 +3271,8 @@ fn channel_picker(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Playback.
 fn settings_playback(app: &mut App, ui: &mut Ui) {
+    let bypass = app.bypass_effects;
+    let bypass_note = bypass.then(|| tr!("settings-audio-effects-bypassed"));
     settings_section(ui, tr!("settings-playback"), None, None, |ui| {
         setting_row(ui, tr!("settings-autoplay"), Some(tr!("settings-autoplay-desc")), |ui| {
             toggle(ui, &mut app.autoplay, tr!("settings-autoplay"));
@@ -3310,11 +3312,11 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.queue_up_next, tr!("settings-queue-up-next"));
         });
     });
-    settings_section(ui, tr!("settings-section-between-songs"), None, None, |ui| {
+    settings_section(ui, tr!("settings-section-between-songs"), None, bypass_note, |ui| {
         // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
-        ui.add_enabled_ui(!app.crossfade, |ui| {
+        ui.add_enabled_ui(!app.crossfade_active(), |ui| {
             setting_row(ui, tr!("settings-gapless-playback"), Some(tr!("settings-gapless-playback-desc")), |ui| {
-                let mut on = !app.crossfade && app.gapless;
+                let mut on = !app.crossfade_active() && app.gapless;
                 if toggle(ui, &mut on, tr!("settings-gapless-playback")).changed() {
                     app.gapless = on;
                     app.set_gapless();
@@ -3323,21 +3325,23 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         setting_row(ui, tr!("settings-crossfade-songs"), Some(tr!("settings-crossfade-songs-desc")), |ui| {
-            if toggle(ui, &mut app.crossfade, tr!("settings-crossfade-songs")).changed() {
+            let changed = ui.add_enabled_ui(!bypass, |ui| toggle(ui, &mut app.crossfade, tr!("settings-crossfade-songs")).changed()).inner;
+            if changed {
                 app.set_crossfade();
             }
         });
         if app.crossfade {
             divider(ui);
             setting_row_wide(ui, tr!("settings-crossfade-length"), None, SLIDER_W, |ui| {
-                if seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, tr!("settings-crossfade-length")).changed() {
+                let changed = ui.add_enabled_ui(!bypass, |ui| seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, tr!("settings-crossfade-length")).changed()).inner;
+                if changed {
                     app.set_crossfade();
                 }
             });
             divider(ui);
             let title = tr!("settings-crossfade-style");
             setting_row(ui, title, Some(tr!("settings-crossfade-style-desc")), |ui| {
-                let btn = dropdown_button(ui, app.crossfade_style.label(), 160.0, title);
+                let btn = ui.add_enabled_ui(!bypass, |ui| dropdown_button(ui, app.crossfade_style.label(), 160.0, title)).inner;
                 widgets::menu_popup(&btn).show(|ui| {
                     widgets::menu_body(ui, 160.0);
                     for style in crate::audio::CrossfadeStyle::ALL {
@@ -3351,12 +3355,13 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             });
             divider(ui);
             setting_row(ui, tr!("settings-crossfade-when-skipping"), Some(tr!("settings-crossfade-when-skipping-desc")), |ui| {
-                toggle(ui, &mut app.crossfade_skips, tr!("settings-crossfade-when-skipping"));
+                ui.add_enabled_ui(!bypass, |ui| toggle(ui, &mut app.crossfade_skips, tr!("settings-crossfade-when-skipping")));
             });
         }
         divider(ui);
         setting_row(ui, tr!("settings-skip-silence"), Some(tr!("settings-skip-silence-desc")), |ui| {
-            if toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed() {
+            let changed = ui.add_enabled_ui(!bypass, |ui| toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed()).inner;
+            if changed {
                 app.audio.set_skip_silence(app.skip_silence);
             }
         });
@@ -3650,16 +3655,38 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
 /// Settings › Sound.
 fn settings_sound(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-sound"), None, None, |ui| {
-        let desc = normalization_desc(app);
+        let label = tr!("settings-bypass-audio-effects");
+        setting_row(ui, label, Some(tr!("settings-bypass-audio-effects-desc")), |ui| {
+            if toggle(ui, &mut app.bypass_effects, label).changed() {
+                app.apply_bypass_effects();
+            }
+        });
+        divider(ui);
+        let desc = if app.bypass_effects { tr!("settings-audio-effects-bypassed").to_owned() } else { normalization_desc(app) };
         setting_row(ui, tr!("settings-volume-normalization"), Some(&desc), |ui| {
             use crate::audio::Normalize;
-            let btn = dropdown_button(ui, app.normalize.label(), 120.0, tr!("settings-volume-normalization"));
+            let btn = ui.add_enabled_ui(!app.bypass_effects, |ui| dropdown_button(ui, app.normalize.label(), 120.0, tr!("settings-volume-normalization"))).inner;
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 120.0);
                 for level in Normalize::ALL {
                     if option_row(ui, level.label(), level == app.normalize).clicked() {
                         app.normalize = level;
                         app.audio.set_normalize(level);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        divider(ui);
+        let label = tr!("settings-audio-headroom");
+        setting_row(ui, label, Some(tr!("settings-audio-headroom-desc")), |ui| {
+            let btn = dropdown_button(ui, app.headroom.label(), 120.0, label);
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 120.0);
+                for headroom in crate::audio::Headroom::ALL {
+                    if option_row(ui, headroom.label(), headroom == app.headroom).clicked() {
+                        app.headroom = headroom;
+                        app.audio.set_headroom(headroom);
                         ui.close();
                     }
                 }
@@ -3697,8 +3724,15 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
                 app.backend.set_high_quality(app.high_quality);
             }
         });
+        if app.high_quality {
+            setting_row(ui, tr!("settings-wait-for-high-quality"), Some(tr!("settings-wait-for-high-quality-desc")), |ui| {
+                if toggle(ui, &mut app.wait_for_high_quality, tr!("settings-wait-for-high-quality")).changed() {
+                    app.backend.set_wait_for_high_quality(app.wait_for_high_quality);
+                }
+            });
+        }
         divider(ui);
-        stereo_settings(app, ui);
+        ui.add_enabled_ui(!app.bypass_effects, |ui| stereo_settings(app, ui));
         divider(ui);
         let desc = if cfg!(windows) { tr!("settings-output-device-desc") } else { tr!("settings-output-device-desc-system") };
         setting_row(ui, tr!("settings-output-device"), Some(desc), |ui| {
@@ -3864,6 +3898,7 @@ fn settings_downloads(app: &mut App, ui: &mut Ui) {
             FileFormat::Aac => tr!("settings-file-format-aac"),
             FileFormat::Opus => tr!("settings-file-format-opus"),
             FileFormat::Mp3 => tr!("settings-file-format-mp3"),
+            FileFormat::Best => tr!("settings-file-format-best"),
         };
         let now = crate::downloads::format();
         // MP3 isn't YouTube's own: what that costs is said once it's picked.
@@ -6046,16 +6081,18 @@ fn eq_preset_message(name: &str) -> Option<&'static str> {
 /// Settings › Playback › Equalizer.
 fn settings_equalizer(app: &mut App, ui: &mut Ui) {
     use crate::audio::eq;
-    settings_section(ui, tr!("settings-equalizer"), None, None, |ui| {
+    let bypass = app.bypass_effects;
+    settings_section(ui, tr!("settings-equalizer"), None, bypass.then(|| tr!("settings-audio-effects-bypassed")), |ui| {
         setting_row(ui, tr!("settings-equalizer"), Some(tr!("settings-equalizer-desc")), |ui| {
-            if toggle(ui, &mut app.eq_on, tr!("settings-equalizer")).changed() {
+            let changed = ui.add_enabled_ui(!bypass, |ui| toggle(ui, &mut app.eq_on, tr!("settings-equalizer")).changed()).inner;
+            if changed {
                 app.set_eq();
             }
         });
         // Whether the equalizer is on or off: off can be what the song is to have.
         divider(ui);
         remember_song_row(app, ui);
-        ui.add_enabled_ui(app.eq_on, |ui| {
+        ui.add_enabled_ui(app.eq_on && !bypass, |ui| {
             divider(ui);
             setting_row(ui, tr!("settings-preset"), None, |ui| {
                 let btn = dropdown_button(ui, eq::preset_name(&app.eq_gains).map_or(tr!("settings-custom"), eq_preset_label), 180.0, tr!("settings-equalizer-preset"));
@@ -6093,12 +6130,12 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
 }
 
 fn settings_tempo(app: &mut App, ui: &mut Ui) {
-    let unused = tempo_unused(app.jam.active(), app.phone_plays());
+    let unused = tempo_unused(app.jam.active(), app.phone_plays()).or_else(|| app.bypass_effects.then(|| tr!("settings-audio-effects-bypassed")));
     settings_section(ui, tr!("settings-playback-speed"), None, unused, |ui| {
         setting_row(ui, tr!("settings-playback-speed"), Some(tr!("settings-playback-speed-desc")), |ui| {
-            toggle(ui, &mut app.tempo_on, tr!("settings-playback-speed"));
+            ui.add_enabled_ui(!app.bypass_effects, |ui| toggle(ui, &mut app.tempo_on, tr!("settings-playback-speed")));
         });
-        ui.add_enabled_ui(app.tempo_on && unused.is_none(), |ui| {
+        ui.add_enabled_ui(app.tempo_on && !app.bypass_effects && unused.is_none(), |ui| {
             use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
             divider(ui);
             setting_row_wide(ui, tr!("settings-speed"), None, SLIDER_W, |ui| {

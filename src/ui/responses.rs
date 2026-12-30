@@ -74,7 +74,7 @@ impl App {
                 // ends before its length asks for the next one before that end (and asks
                 // again after the seek back). Missed, `Finished` goes back.
                 AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) && self.ab_stretch().is_some() => {}
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
+                AudioEvent::Ending { generation } if generation == self.generation && self.crossfade_active() && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
                     self.handoff = true;
                     self.go_on_from_end();
                     self.handoff = false;
@@ -271,6 +271,7 @@ impl App {
 
     fn on_resp(&mut self, r: Resp, now: f64) {
         match r {
+            Resp::RefreshQualityPrefetch => self.prefetch_next(),
             // Parsed before Show music videos on Home changed: it would bring back what the
             // switch took away (or the other way round), and be cached under the new setting.
             Resp::Home(page) if home_is_stale(&page, self.home_videos) => {}

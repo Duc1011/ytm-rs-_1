@@ -873,6 +873,9 @@ pub struct App {
     /// Music keeps the screen on and unlocked too, not only a video.
     keep_screen_on: bool,
     high_quality: bool,
+    wait_for_high_quality: bool,
+    bypass_effects: bool,
+    headroom: crate::audio::Headroom,
     backup_stream: bool,
     /// Settings › Account: the account counts as having YouTube Music Premium, for when
     /// the check misses it (#1220).
@@ -1519,6 +1522,7 @@ impl App {
         saved::reset(logged_in);
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
+        backend.set_wait_for_high_quality(get("wait_for_high_quality").is_some_and(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
         backend.set_backup_stream(backup_stream);
         let music_premium = get("music_premium").is_some_and(|v| v == "1");
@@ -1722,6 +1726,9 @@ impl App {
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             keep_screen_on: get("keep_screen_on").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
+            wait_for_high_quality: get("wait_for_high_quality").is_some_and(|v| v == "1"),
+            bypass_effects: get("bypass_effects").is_some_and(|v| v == "1"),
+            headroom: crate::audio::Headroom::from_key(&get("audio_headroom").unwrap_or_default()),
             backup_stream,
             music_premium,
             audio_cache,
@@ -1888,7 +1895,7 @@ impl App {
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             seek_knob_always: get("seek_knob_always").is_some_and(|v| v == "1"),
             waveform_seek_bar: get("waveform_seek_bar").is_some_and(|v| v == "1"),
-            quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
+            quality_badge: get("quality_badge").is_none_or(|v| v == "1"),
             centered_search_bar: get("centered_search_bar").is_some_and(|v| v == "1"),
             artist_column: artist_column(get("artist_column").as_deref()),
             hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
@@ -2128,10 +2135,12 @@ impl App {
         }
         app.audio.set_normalize(app.normalize);
         crate::covers::set_hidden(app.hide_covers);
+        app.audio.set_headroom(app.headroom);
         app.set_gapless();
         app.audio.set_spectrum(false);
         app.set_crossfade();
         app.audio.set_crossfade_style(app.crossfade_style);
+        app.apply_bypass_effects();
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
@@ -3680,6 +3689,9 @@ impl App {
         storage.set_string("resume_on_open", b(self.resume_on_open));
         storage.set_string("keep_screen_on", b(self.keep_screen_on));
         storage.set_string("high_quality", b(self.high_quality));
+        storage.set_string("wait_for_high_quality", b(self.wait_for_high_quality));
+        storage.set_string("bypass_effects", b(self.bypass_effects));
+        storage.set_string("audio_headroom", self.headroom.key().to_owned());
         storage.set_string("backup_stream", b(self.backup_stream));
         storage.set_string("music_premium", b(self.music_premium));
         storage.set_string("audio_cache", b(self.audio_cache));

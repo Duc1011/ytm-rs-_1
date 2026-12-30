@@ -1987,7 +1987,14 @@ fn tempo_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accen
             });
             ui.add_space(6.0);
         }
-        ui.add_enabled_ui(unused.is_none(), |ui| {
+        if app.bypass_effects {
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.add(egui::Label::new(egui::RichText::new(crate::tr!("settings-audio-effects-bypassed")).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
+            });
+            ui.add_space(6.0);
+        }
+        ui.add_enabled_ui(!app.bypass_effects && unused.is_none(), |ui| {
             let now = app.sound().tempo;
             for pair in Vibe::ALL.chunks(2) {
                 card_chips(ui, pair, |v| (v.label(), v.tempo(now) == now), |v| app.set_tempo(v.tempo(now)));
@@ -2160,6 +2167,86 @@ fn paint_heat(p: &egui::Painter, heat: &crate::heatmap::Heatmap, line: Rect, pla
             p.circle_filled(at, r + 1.0, theme::with_alpha(theme::bg(), 0.9 * shown));
             p.circle_filled(at, r, theme::with_alpha(c, shown));
         }
+    }
+}
+
+fn stream_codec(codec: crate::quality::Codec) -> &'static str {
+    use crate::quality::Codec;
+    match codec {
+        Codec::Opus => crate::tr!("player-audio-opus"),
+        Codec::Aac => crate::tr!("player-audio-aac"),
+        Codec::Mp3 => crate::tr!("player-audio-mp3"),
+        Codec::Flac => crate::tr!("player-audio-flac"),
+        Codec::Alac => crate::tr!("player-audio-alac"),
+        Codec::Wav => crate::tr!("player-audio-wav"),
+        Codec::Unknown => crate::tr!("player-audio-unknown"),
+    }
+}
+
+fn stream_frequency(rate: u32) -> String {
+    crate::tr!("player-audio-frequency", rate = f64::from(rate) / 1000.0)
+}
+
+fn stream_fallback(fallback: crate::quality::Fallback) -> &'static str {
+    use crate::quality::Fallback;
+    match fallback {
+        Fallback::HlsAfterFile => crate::tr!("player-audio-fallback-file"),
+        Fallback::BotCheck => crate::tr!("player-audio-fallback-bot"),
+        Fallback::PremiumRequired => crate::tr!("player-audio-fallback-premium"),
+        Fallback::PremiumCheckFailed => crate::tr!("player-audio-fallback-premium-check"),
+        Fallback::SolverPending => crate::tr!("player-audio-fallback-pending"),
+        Fallback::SolverDeferred => crate::tr!("player-audio-fallback-deferred"),
+        Fallback::SolverTimedOut => crate::tr!("player-audio-fallback-timeout"),
+        Fallback::SolverFailed => crate::tr!("player-audio-fallback-solver"),
+        Fallback::HighQualityFailed => crate::tr!("player-audio-fallback-web"),
+        Fallback::HighQualityDecodeFailed => crate::tr!("player-audio-fallback-decode"),
+        Fallback::HighQualityUnavailable => crate::tr!("player-audio-fallback-unavailable"),
+    }
+}
+
+pub(super) fn stream_details(ui: &mut Ui, info: &crate::quality::StreamInfo, mixer: Option<u32>, output: Option<u32>, headroom: crate::audio::Headroom) {
+    let unknown = || crate::tr!("player-audio-unknown").to_owned();
+    let frequency = stream_frequency;
+    let channels = info.channels.map_or_else(unknown, |channels| crate::tr!("player-audio-channels", channels = channels));
+    let input = info.sample_rate.map_or_else(unknown, frequency);
+    let rate = match (info.sample_rate, mixer, output) {
+        (Some(from), Some(mixer), Some(to)) if mixer != from && mixer != to => {
+            crate::tr!("player-audio-resampled-through", from = frequency(from), mixer = frequency(mixer), to = frequency(to))
+        }
+        (Some(from), _, Some(to)) if from != to => crate::tr!("player-audio-resampled", from = frequency(from), to = frequency(to)),
+        (_, _, output) => output.map_or_else(unknown, frequency),
+    };
+    ui.set_min_width(220.0);
+    ui.strong(crate::tr!("player-audio-details"));
+    ui.label(crate::tr!("player-audio-detail-codec", codec = stream_codec(info.codec)));
+    if let Some(itag) = info.itag {
+        ui.label(crate::tr!("player-audio-detail-itag", itag = itag));
+    }
+    if info.drc {
+        ui.label(crate::tr!("player-audio-detail-drc"));
+    }
+    if info.codec.lossless() {
+        if let Some(depth) = info.bit_depth {
+            ui.label(crate::tr!("player-audio-detail-depth", depth = depth));
+        }
+    } else {
+        let bitrate = info.kbps.map_or_else(unknown, |rate| {
+            if info.bitrate_estimated {
+                crate::tr!("player-audio-estimated-bitrate", rate = rate)
+            } else {
+                crate::tr!("player-audio-average-bitrate", rate = rate)
+            }
+        });
+        ui.label(crate::tr!("player-audio-detail-bitrate", bitrate = bitrate));
+    }
+    ui.label(crate::tr!("player-audio-detail-decoded", rate = input, channels = channels));
+    ui.label(crate::tr!("player-audio-detail-output", rate = rate));
+    ui.label(crate::tr!("player-audio-detail-source", source = info.origin_label()));
+    if headroom != crate::audio::Headroom::Off {
+        ui.label(crate::tr!("player-audio-detail-headroom", gain = headroom.label()));
+    }
+    if let Some(fallback) = info.fallback {
+        ui.label(crate::tr!("player-audio-detail-fallback", reason = stream_fallback(fallback)));
     }
 }
 
@@ -2624,8 +2711,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         if tresp.clicked() {
             app.actions.push(Action::OpenNowPlaying(true));
         }
-        if pill_w > 0.0 {
-            super::nowplaying::quality_badge_at(app, ui, pos2(tr.right() + 6.0, tr.center().y - 12.0), t, false);
+        if pill_w > 0.0
+            && let Some((resp, info)) = super::nowplaying::quality_badge_pill(app, ui, pos2(tr.right() + 6.0, tr.center().y - 12.0), t, false)
+        {
+            let resp = resp.on_hover_text(crate::tr!("player-audio-details"));
+            widgets::menu_popup(&resp).align(egui::RectAlign::TOP_START).show(|ui| {
+                stream_details(ui, &info, status.mixer_rate().map(|rate| rate.get()), status.output_rate(), app.headroom);
+            });
         }
         let mut ax = x;
         // A byline too long for its room scrolls while hovered, and still opens the artist.
