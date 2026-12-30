@@ -102,6 +102,11 @@ const FILE: &str = "account.json";
 const LEGACY: &str = "rustypipe_cache.json";
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn saved_for_audio_audit(data_dir: &Path) -> Option<Self> {
+        crate::vault::get(VAULT, data_dir).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    }
+
     pub fn new(cookie: String, session_index: u32, page_id: Option<String>) -> Self {
         Self { cookie, session_index, page_id, cache_id: uuid::Uuid::new_v4().to_string(), visitor_data: None, user: None, replaced: Default::default(), login: new_login() }
     }
@@ -427,8 +432,10 @@ impl Session {
         let body = json!({"context": {"client": {"clientName": "WEB", "clientVersion": WEB, "hl": ENGLISH.hl, "gl": ENGLISH.gl}}, "browseId": "FEwhat_to_watch"});
         let resp = self.post(http, "https://www.youtube.com", "browse", ("1", WEB, UA), body).await?;
         let logo = &resp["topbar"]["desktopTopbarRenderer"]["logo"]["topbarLogoRenderer"];
-        Ok(logo["iconImage"]["iconType"] == "YOUTUBE_PREMIUM_LOGO"
-            || logo["tooltipText"].to_string().to_lowercase().contains("premium"))
+        let premium_icon = logo["iconImage"]["iconType"] == "YOUTUBE_PREMIUM_LOGO";
+        let premium_tooltip = logo["tooltipText"].to_string().to_lowercase().contains("premium");
+        log::info!("Premium response: logo={}, icon={}, tooltip={}", logo.is_object(), premium_icon, premium_tooltip);
+        Ok(premium_icon || premium_tooltip)
     }
 
     /// The web player's answer for `video_id`, if it's playable. `sts`: the player
@@ -466,6 +473,7 @@ impl Session {
             return Ok(Audio::Feed(feed));
         }
         let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+        crate::innertube::log_audio_formats("web music", video_id, formats);
         let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
         log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
         Ok(Audio::YouTube(solved(solver, &player, &resp, f).await?))
@@ -503,7 +511,8 @@ pub async fn solved(solver: &Solver, player: &Player, resp: &Value, f: &Value) -
     }
     url.query_pairs_mut().clear().extend_pairs(pairs);
     let (itag, bitrate) = (f["itag"].as_u64().unwrap_or(0) as u32, crate::innertube::bitrate(f));
-    Ok(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate })
+    let info = crate::quality::StreamInfo::youtube(f, size, duration_ms, crate::quality::Origin::Premium);
+    Ok(Stream { info, url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate })
 }
 
 pub enum Audio {
@@ -609,6 +618,9 @@ fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
 pub fn pick_format(formats: &[Value], want: Want) -> Option<&Value> {
     let itags: &[u64] = match want {
         Want::Play => &[774, 141, 251, 140, 139],
+        Want::Best => &[774, 141, 251, 140],
+        Want::PlayAfter774 => &[141, 251, 140, 139],
+        Want::Itag(itag) => return crate::innertube::audio_format(formats, itag),
         Want::Aac => &[141, 140, 139],
         Want::Opus => &[774, 251, 141, 140, 139],
     };
@@ -622,6 +634,23 @@ fn is_opus(format: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn best_download_prefers_higher_quality_before_codec() {
+        let all = [json!({"itag":140}), json!({"itag":251}), json!({"itag":141}), json!({"itag":774})];
+        for (files, tag) in [(4, 774), (3, 141), (2, 251), (1, 140)] {
+            assert_eq!(pick_format(&all[..files], Want::Best).unwrap()["itag"], tag);
+        }
+        assert!(pick_format(&[json!({"itag":139})], Want::Best).is_none());
+    }
+
+    #[test]
+    fn playback_recovery_does_not_retry_774() {
+        let formats = [json!({"itag":774}), json!({"itag":141}), json!({"itag":251})];
+        assert_eq!(pick_format(&formats, Want::Play).unwrap()["itag"], 774);
+        assert_eq!(pick_format(&formats, Want::PlayAfter774).unwrap()["itag"], 141);
+        assert_eq!(pick_format(&formats, Want::Itag(251)).unwrap()["itag"], 251);
+    }
+
     #[test]
     fn a_conflict_reads_as_already_uploaded() {
         assert!(already_uploaded(&status_error(reqwest::StatusCode::CONFLICT, "")));

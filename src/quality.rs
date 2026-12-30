@@ -45,6 +45,21 @@ impl Codec {
         name.rsplit_once('.').map_or(Codec::Unknown, |(_, ext)| Self::from_ext(ext))
     }
 
+    /// By YouTube's format number or reported MIME/codec string.
+    pub fn from_format(itag: Option<u32>, mime: &str) -> Self {
+        let mime = mime.to_ascii_lowercase();
+        let has_codec = |name| mime.split(|c: char| !c.is_ascii_alphanumeric() && c != '.').any(|part| part == name);
+        if matches!(itag, Some(251 | 774)) || has_codec("opus") {
+            Self::Opus
+        } else if matches!(itag, Some(140 | 141 | 234)) || has_codec("mp4a.40.2") {
+            Self::Aac
+        } else if mime == "mp3" || mime.split(';').next() == Some("audio/mpeg") {
+            Self::Mp3
+        } else {
+            Self::Unknown
+        }
+    }
+
     /// Codec names are the same in every language.
     fn name(self) -> Option<&'static str> {
         match self {
@@ -77,6 +92,22 @@ pub enum Origin {
     Source { name: String },
 }
 
+/// Why playback fell back from the preferred or high-quality stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    HlsAfterFile,
+    BotCheck,
+    PremiumRequired,
+    PremiumCheckFailed,
+    SolverPending,
+    SolverDeferred,
+    SolverTimedOut,
+    SolverFailed,
+    HighQualityFailed,
+    HighQualityDecodeFailed,
+    HighQualityUnavailable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamInfo {
     pub codec: Codec,
@@ -92,6 +123,16 @@ pub struct StreamInfo {
     /// sample, whose rate the pill shows).
     pub sample_rate: Option<u32>,
     pub origin: Origin,
+    /// Whether YouTube flagged this format as dynamic-range-compressed (`isDrc`).
+    pub drc: bool,
+    /// True for size/duration or yt-dlp `abr` estimates, false for YouTube `averageBitrate`.
+    pub bitrate_estimated: bool,
+    /// Decoded channel count, once a decoder has opened the stream.
+    pub channels: Option<u16>,
+    /// Reason playback fell back from a preferred or high-quality stream, if any.
+    pub fallback: Option<Fallback>,
+    /// A standard stream found while the high-quality player was still preparing.
+    pub pending_high_quality: bool,
 }
 
 /// The average bitrate of `bytes` over `duration_ms`, else `fallback_bps` (what the
@@ -103,7 +144,58 @@ pub fn kbps(bytes: u64, duration_ms: u64, fallback_bps: Option<u64>) -> Option<u
 
 impl StreamInfo {
     pub fn new(codec: Codec, itag: Option<u32>, kbps: Option<u32>, origin: Origin) -> Self {
-        Self { codec, itag, kbps: kbps.filter(|&k| k > 0), bit_depth: None, sample_rate: None, origin }
+        Self {
+            codec,
+            itag,
+            kbps: kbps.filter(|&k| k > 0),
+            bit_depth: None,
+            sample_rate: None,
+            origin,
+            drc: false,
+            bitrate_estimated: false,
+            channels: None,
+            fallback: None,
+            pending_high_quality: false,
+        }
+    }
+
+    /// Whether this stream is one of YouTube's high-bitrate Premium formats (Opus 774 or AAC 141).
+    pub fn high_quality(&self) -> bool {
+        matches!(self.itag, Some(774 | 141))
+    }
+
+    /// Metadata from a YouTube `adaptiveFormats` entry. Uses `averageBitrate` when present
+    /// (`bitrate_estimated: false`), else estimates from `size` and `duration_ms`
+    /// (`bitrate_estimated: true`); never uses peak `bitrate` as an average.
+    pub fn youtube(format: &serde_json::Value, size: u64, duration_ms: u64, origin: Origin) -> Self {
+        let itag = format["itag"].as_u64().and_then(|v| u32::try_from(v).ok());
+        let average_bps = format["averageBitrate"].as_u64().filter(|&bps| bps > 0);
+        let (kbps, bitrate_estimated) = match average_bps {
+            Some(bps) => (kbps(0, 0, Some(bps)), false),
+            None => (kbps(size, duration_ms, None), true),
+        };
+        let mut info = Self::new(
+            Codec::from_format(itag, format["mimeType"].as_str().unwrap_or_default()),
+            itag,
+            kbps,
+            origin,
+        );
+        info.drc = format["isDrc"] == true;
+        info.bitrate_estimated = bitrate_estimated;
+        info
+    }
+
+    /// Fill in sample rate and channel count from a decoded `rodio::Source`.
+    pub fn with_decoded(mut self, source: &impl rodio::Source) -> Self {
+        self.sample_rate = Some(source.sample_rate().get());
+        self.channels = Some(source.channels().get());
+        self
+    }
+
+    /// Attach or replace the fallback reason on this stream metadata.
+    pub fn with_fallback(mut self, fallback: Option<Fallback>) -> Self {
+        self.fallback = fallback;
+        self
     }
 
     /// A downloaded file's: what it is by what's in it (`content`: an .m4a may hold ALAC,
@@ -117,6 +209,7 @@ impl StreamInfo {
         let duration_ms = if duration_ms > 0 { duration_ms } else { read.as_ref().map_or(0, |c| c.duration_ms) };
         let codec = read.as_ref().map_or_else(|| Codec::from_ext(&ext), |c| c.codec);
         let mut info = Self::new(codec, None, kbps(data.len() as u64, duration_ms, None), Origin::Downloaded { ext });
+        info.bitrate_estimated = true;
         if let Some(c) = read.filter(|c| c.codec.lossless()) {
             (info.bit_depth, info.sample_rate) = (c.bit_depth, c.sample_rate);
         }
@@ -459,10 +552,68 @@ mod tests {
     fn a_downloaded_file_reads_by_its_extension_and_size() {
         let data = vec![0u8; 2_925_000];
         let i = StreamInfo::downloaded("OPUS", &data, 180_000);
-        assert_eq!(i, StreamInfo { codec: Codec::Opus, itag: None, kbps: Some(130), bit_depth: None, sample_rate: None, origin: Origin::Downloaded { ext: "opus".into() } });
+        assert_eq!(i, StreamInfo {
+            codec: Codec::Opus,
+            itag: None,
+            kbps: Some(130),
+            bit_depth: None,
+            sample_rate: None,
+            origin: Origin::Downloaded { ext: "opus".into() },
+            drc: false,
+            bitrate_estimated: true,
+            channels: None,
+            fallback: None,
+            pending_high_quality: false,
+        });
         // No length known, nor a header to read it from: no bitrate rather than a wrong one.
         let i = StreamInfo::downloaded("m4a", &data, 0);
         assert_eq!((i.codec, i.kbps), (Codec::Aac, None));
+    }
+
+    #[test]
+    fn codec_comes_from_the_itag_or_reported_format() {
+        assert_eq!(Codec::from_format(Some(774), ""), Codec::Opus);
+        assert_eq!(Codec::from_format(None, "audio/webm; codecs=\"opus\""), Codec::Opus);
+        assert_eq!(Codec::from_format(Some(234), ""), Codec::Aac);
+        assert_eq!(Codec::from_format(None, "audio/mp4; codecs=\"mp4a.40.2\""), Codec::Aac);
+        assert_eq!(Codec::from_format(None, "audio/mpeg"), Codec::Mp3);
+        assert_eq!(Codec::from_format(Some(139), "mp4a.40.5"), Codec::Unknown);
+        assert_eq!(Codec::from_format(None, "mp4a.40.29"), Codec::Unknown);
+    }
+
+    #[test]
+    fn youtube_prefers_average_bitrate_and_never_uses_peak_as_average() {
+        let format = serde_json::json!({"itag": 774, "averageBitrate": 256_340, "bitrate": 280_000});
+        let info = StreamInfo::youtube(&format, 160_000, 10_000, Origin::Premium);
+        assert_eq!(info.codec, Codec::Opus);
+        assert_eq!(info.itag, Some(774));
+        assert_eq!(info.kbps, Some(256));
+        assert!(!info.bitrate_estimated);
+        assert!(!info.drc);
+        assert!(info.high_quality());
+
+        let peak_only = serde_json::json!({"itag": 251, "bitrate": 280_000, "isDrc": true});
+        let est = StreamInfo::youtube(&peak_only, 160_000, 10_000, Origin::Stream);
+        assert_eq!(est.kbps, Some(128));
+        assert!(est.bitrate_estimated);
+        assert!(est.drc);
+        assert!(!est.high_quality());
+
+        let unknown = StreamInfo::youtube(&serde_json::json!({"bitrate": 280_000}), 0, 0, Origin::Stream);
+        assert_eq!(unknown.kbps, None);
+        assert!(unknown.bitrate_estimated);
+        assert!(!unknown.high_quality());
+    }
+
+    #[test]
+    fn high_quality_and_fallback_helpers() {
+        assert!(StreamInfo::new(Codec::Opus, Some(774), Some(256), Origin::Premium).high_quality());
+        assert!(StreamInfo::new(Codec::Aac, Some(141), Some(256), Origin::Premium).high_quality());
+        assert!(!StreamInfo::new(Codec::Opus, Some(251), Some(130), Origin::Stream).high_quality());
+        assert!(!StreamInfo::new(Codec::Aac, Some(140), Some(128), Origin::Stream).high_quality());
+        assert!(!StreamInfo::new(Codec::Opus, None, Some(256), Origin::Stream).high_quality());
+        let fb = StreamInfo::new(Codec::Aac, Some(234), None, Origin::Stream).with_fallback(Some(Fallback::HlsAfterFile));
+        assert_eq!(fb.fallback, Some(Fallback::HlsAfterFile));
     }
 
     #[test]

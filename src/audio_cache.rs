@@ -136,14 +136,8 @@ pub fn open(data_dir: &Path, video_id: &str, want_premium: bool) -> Option<Arc<S
     crate::cache::touch(&path);
     log::info!("{video_id}: playing the copy kept on disk");
     data.drain(..start);
-    let info = StreamInfo {
-        codec: Codec::from_ext(&h.codec),
-        itag: h.itag,
-        kbps: h.kbps,
-        bit_depth: None,
-        sample_rate: h.sample_rate,
-        origin: Origin::Cached { premium: h.premium },
-    };
+    let mut info = StreamInfo::new(Codec::from_ext(&h.codec), h.itag, h.kbps, Origin::Cached { premium: h.premium });
+    info.sample_rate = h.sample_rate;
     let shared = Shared::from_bytes(data, h.duration_ms, h.loudness_db);
     shared.set_info(info);
     Some(shared)

@@ -1396,6 +1396,15 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, range: Range) -> any
     Ok(buf.freeze())
 }
 
+/// Check the last byte with the same range convention as the file downloader.
+pub async fn file_tail_available(http: &reqwest::Client, url: &str, ua: &str, size: u64) -> bool {
+    let Some(last) = size.checked_sub(1) else { return false };
+    let url = format!("{url}&range={last}-{last}");
+    tokio::time::timeout(std::time::Duration::from_secs(2), fetch(http, &url, ua, Range::Param(last, last)))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
 /// A source's address that doesn't answer for its file any more (it ran out, mostly):
 /// a fresh one is asked for, as after YouTube's 403.
 #[derive(Debug)]
@@ -1939,7 +1948,20 @@ fn decoder_over(mut reader: StreamReader, seekable: bool) -> anyhow::Result<Trac
     let size = shared.total;
     if shared.opus {
         let duration_ms = shared.length_ms();
-        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(reader, size, duration_ms)?)));
+        let is_774 = shared.info().is_some_and(|i| i.itag == Some(774));
+        let open = || -> anyhow::Result<TrackDecoder> {
+            let mut decoder = crate::opus::OpusSource::new(reader, size, duration_ms)?;
+            if is_774 {
+                decoder.prime()?;
+            }
+            Ok(TrackDecoder::Opus(Box::new(decoder)))
+        };
+        return if is_774 {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid high-bitrate Opus container")))
+        } else {
+            open()
+        };
     }
     let (feed, own) = (shared.feed, shared.own);
     // A feed's file is probed for what it is: MP3, or AAC in an MP4 whose index may

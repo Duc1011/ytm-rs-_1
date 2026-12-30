@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use tokio::runtime::Runtime;
@@ -19,6 +20,7 @@ use crate::lookups::{Lookups, Slot, Waiting};
 use crate::lyrics::{self, LyricsSet};
 use crate::model::{self, Card, Target, Thumb, Track, sized};
 use crate::proxy::{ConnectionRefused, Over};
+use crate::quality::{Codec, Fallback, Origin, StreamInfo};
 use crate::stream::{self, Shared};
 use crate::innertube::Want;
 use crate::jsc::Script;
@@ -650,6 +652,7 @@ pub enum PlaylistChange {
 }
 
 pub enum Resp {
+    RefreshQualityPrefetch,
     Home(ytm::HomePage),
     HomeMore(ytm::HomePage),
     QuickPicksMore { seed: String, tracks: Vec<Track> },
@@ -1473,7 +1476,8 @@ pub struct Backend {
     jsc: Arc<jsc::Solver>,
     /// Whether the signed-in account has Premium; checked once per sign-in. A failed
     /// check is retried no sooner than `PREMIUM_RETRY` later.
-    premium: Arc<tokio::sync::Mutex<Result<bool, Option<std::time::Instant>>>>,
+    premium: Arc<tokio::sync::Mutex<PremiumState>>,
+    quality_history: Arc<std::sync::Mutex<QualityHistory>>,
     /// High quality: with Premium, every song goes through the signed-in web player
     /// for its 256 kbps stream instead of the anonymous 128 kbps one.
     hq: Arc<std::sync::atomic::AtomicBool>,
@@ -1481,6 +1485,7 @@ pub struct Backend {
     audio_cache: Arc<std::sync::atomic::AtomicU64>,
     /// Songs written to it this session, to trim it every so often.
     audio_cache_writes: Arc<std::sync::atomic::AtomicUsize>,
+    wait_for_hq: Arc<std::sync::atomic::AtomicBool>,
     backup_stream: Arc<std::sync::atomic::AtomicBool>,
     /// Settings › Account › My account has YouTube Music Premium: the account counts as
     /// Premium whatever the check says (`is_premium`).
@@ -1489,6 +1494,7 @@ pub struct Backend {
     clean: Arc<std::sync::atomic::AtomicBool>,
     /// The visionOS player's file URLs were refused past 1 MiB this session (YouTube
     /// wants a PO token for them on this network): songs play from its HLS segments.
+    file_recovery: Arc<FileRecovery>,
     visionos_hls: Arc<std::sync::atomic::AtomicBool>,
     /// Sources whose stream of a song was refused lately: it reopens from the next one.
     refusals: Arc<Refusals>,
@@ -1538,7 +1544,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), prefetch_for: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { wait_for_hq: Default::default(), quality_history: Default::default(), rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(PremiumState::new(0, None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), clean: Default::default(), file_recovery: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), prefetch_for: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1622,7 +1628,7 @@ impl Backend {
         // A Premium check running now is for the old channel: let it finish, then forget it.
         let mut premium = self.premium.lock().await;
         let epoch = self.api.switch_channel(page_id, epoch)?;
-        *premium = Err(None);
+        *premium = PremiumState::new(epoch, Some(Instant::now()));
         drop(premium);
         self.account_changed();
         self.warm_signed_in();
@@ -1638,7 +1644,7 @@ impl Backend {
 
     /// After a sign-out: the Premium check, and the sign-in window's copy of the session.
     async fn forget_signed_in(&self) {
-        *self.premium.lock().await = Err(None);
+        *self.premium.lock().await = PremiumState::new(self.api.epoch(), None);
         let profile = self.login_profile();
         let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
     }
@@ -2277,6 +2283,7 @@ impl Backend {
                 }
                 Req::Play { video_id, generation, at, listed_at, report, song_of, song, ask } => match self.start_playback(&video_id, song_of.as_ref(), song.map(|t| *t), ask, Play { generation, at, listed_at, report }).await {
                     Ok(()) => return Ok(None),
+                    Err(_) if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
                         let msg = if unreachable(&e) { crate::tr!("backend-unreachable").to_owned() } else { format!("{e:#}") };
@@ -2550,7 +2557,7 @@ impl Backend {
                 }
                 Req::SetCookie(input) => {
                     self.set_cookie(&input).await?;
-                    *self.premium.lock().await = Err(None);
+                    *self.premium.lock().await = PremiumState::new(self.api.epoch(), Some(Instant::now()));
                     self.warm_signed_in();
                     log::info!("signed in");
                     Resp::LoggedIn(true)
@@ -3213,6 +3220,12 @@ impl Backend {
                     }
                     None => self.open_stream(&video_id, of_sources(&video_id, song.as_ref()), false, &skipped).await,
                 };
+                if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+                    if let Ok(stream) = opened {
+                        self.cancel_if_not_current(&stream);
+                    }
+                    return Ok(());
+                }
                 match opened {
                     Ok(s) => s,
                     Err(_) if skipped() => return Ok(()),
@@ -3288,8 +3301,10 @@ impl Backend {
         let reopen = (self.clone(), listed.to_owned(), report);
         let report = (report && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.to_owned()));
         let status = audio.status.clone();
-        let open = move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration)> {
-            let mut d = stream::decoder(shared.clone(), seek)?;
+        let retry = self.clone();
+        let retry_id = video_id.to_owned();
+        let open = move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration, Arc<Shared>)> {
+            let (mut d, opened) = decode_playback(&shared, seek, || retry.open_after_774(&retry_id, generation))?;
             let mut place = |at| rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"));
             // It has played on there while this loaded (a live broadcast is just where it is).
             let length = Some(shared.length_ms()).filter(|ms| *ms > 0).map(std::time::Duration::from_millis);
@@ -3299,12 +3314,24 @@ impl Backend {
             } else if seek {
                 place(at)?;
             }
-            Ok((d, at))
+            Ok((d, at, opened))
         };
         tokio::task::spawn_blocking(move || match open() {
-            Ok((decoder, at)) => {
+            Ok((decoder, at, opened)) => {
+                if generation != audio.status.wanted_gen.load(Ordering::Acquire) {
+                    reopen.0.cancel_if_not_current(&opened);
+                    return;
+                }
+                if !Arc::ptr_eq(&shared2, &opened) {
+                    let mut current = reopen.0.current.lock().unwrap();
+                    if let Some((_, stream)) = current.as_mut().filter(|(_, s)| Arc::ptr_eq(s, &shared2)) {
+                        *stream = opened.clone();
+                    }
+                    drop(current);
+                    reopen.0.cancel_if_not_current(&shared2);
+                }
                 log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
-                audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
+                audio.send(AudioCmd::Start { generation, decoder, shared: opened, at });
                 // Skipped past before it started: that one doesn't count.
                 if let Some((this, id)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
                     this.spawn_report_play(id, generation);
@@ -3417,7 +3444,7 @@ impl Backend {
             let _ = self.tx.send(Resp::StagedSong { generation, listed: listed.to_owned(), song });
             (self.wake)();
         }
-        if let Some((_, _, old)) = self.staged.lock().unwrap().replace((generation, video_id, shared.clone()))
+        if let Some((_, _, old)) = self.staged.lock().unwrap().replace((generation, video_id.clone(), shared.clone()))
             && !Arc::ptr_eq(&old, &shared)
         {
             self.cancel_if_not_current(&old);
@@ -3428,36 +3455,45 @@ impl Backend {
                 this.audio.status.wanted_gen.load(Ordering::Relaxed) == after
                     && this.audio.status.staged_gen.load(Ordering::Acquire) == generation
             };
-            let drop_if_stale = || {
+            let drop_if_stale = |opened: &Arc<Shared>| {
                 let mut slot = this.staged.lock().unwrap();
                 if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
                     slot.take();
                 }
                 drop(slot);
-                this.cancel_if_not_current(&shared2);
+                this.cancel_if_not_current(opened);
             };
-            match stream::decoder(shared, false) {
-                Ok(decoder) => {
+            match decode_playback(&shared, false, || this.open_after_774(&video_id, after)) {
+                Ok((decoder, opened)) => {
                     if !valid() {
-                        drop_if_stale();
+                        drop_if_stale(&opened);
                         return;
+                    }
+                    {
+                        let mut slot = this.staged.lock().unwrap();
+                        if let Some((_, _, entry)) = slot.as_mut().filter(|(g, _, s)| *g == generation && Arc::ptr_eq(s, &shared2)) {
+                            *entry = opened.clone();
+                        }
+                    }
+                    if !Arc::ptr_eq(&shared2, &opened) {
+                        this.cancel_if_not_current(&shared2);
                     }
                     // Pre-decode the first Tempo block and warm head blocks off the audio thread
                     // so the real-time callback never stalls on the network at handoff.
                     let song_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     // Sing on: its vocals start now, ready when it plays.
-                    let decoder = crate::sing::Sing::new(decoder, Some(shared2.clone()), std::time::Duration::ZERO, std::time::Duration::ZERO);
-                    let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, speed, std::time::Duration::ZERO, song_ms.clone()));
-                    shared2.warm_head(std::time::Duration::from_secs(1));
+                    let decoder = crate::sing::Sing::new(decoder, Some(opened.clone()), std::time::Duration::ZERO, std::time::Duration::ZERO);
+                    let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, speed, std::time::Duration::ZERO, song_ms.clone(), this.audio.status.mixer_rate()));
+                    opened.warm_head(std::time::Duration::from_secs(1));
                     if valid() {
-                        this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms });
+                        this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: opened, fallback_duration_ms });
                     } else {
-                        drop_if_stale();
+                        drop_if_stale(&opened);
                     }
                 }
                 Err(e) => {
                     log::debug!("stage gen {generation}: decoder failed ({e:#}); will fall back at end");
-                    drop_if_stale();
+                    drop_if_stale(&shared2);
                 }
             }
         });
@@ -3701,7 +3737,7 @@ impl Backend {
                 Place::YouTube => {
                     let _looking = self.listed.looking(video_id);
                     let (source, s) = self.resolve(video_id, Want::Play, cancel).await?;
-                    return Ok(Found::Url(source, s));
+                    return Ok(Found::Url(source, Box::new(s)));
                 }
             }
         }
@@ -3745,10 +3781,23 @@ impl Backend {
         self.rt.spawn(switch_once_found(audio.status.clone(), lookup, generation, after, current, move || crate::sources::changes() == list, declined, move |better| audio.send(AudioCmd::Improve(better))));
     }
 
+    fn open_after_774(&self, video_id: &str, generation: u64) -> anyhow::Result<Arc<Shared>> {
+        let mut alternative = self.rt.handle().block_on(async {
+            tokio::select! {
+                biased;
+                () = self.audio.status.wait_for_generation_change(generation) => anyhow::bail!("playback changed"),
+                result = self.resolve_from(Source::WebMusic, video_id, Want::PlayAfter774, &|| false) => result,
+            }
+        })?;
+        alternative.info.fallback = Some(Fallback::HighQualityDecodeFailed);
+        log::info!("itag 774 could not be decoded; trying itag {:?}", alternative.info.itag);
+        Ok(self.start_stream(video_id, Found::Url(Source::WebMusic, Box::new(alternative)), false))
+    }
+
     fn start_stream(&self, video_id: &str, found: Found, prefetch: bool) -> Arc<Shared> {
         let (source, s) = match found {
             Found::Saved(shared) | Found::Own(shared) => return shared,
-            Found::Url(source, s) => (source, s),
+            Found::Url(source, s) => (source, *s),
         };
         match &s.media {
             stream::Media::LiveHls(live) => log::info!("stream {video_id}: live HLS ({} initial segments) from {source:?}", live.initial_segments.len()),
@@ -3770,7 +3819,7 @@ impl Backend {
         // too), before the reader hears of it and reopens it.
         let (runs, id) = (self.ytdlp_runs.clone(), video_id.to_owned());
         shared.on_failed(move || runs.forget(&id));
-        let refresh = Some(self.refresher(source, video_id, &s));
+        let refresh = Some(self.refresher(source, video_id, &s, Want::Play));
         let (this, buffer, id) = (self.clone(), shared.clone(), video_id.to_owned());
         // A Clear cache from here on means this stream isn't kept.
         let epoch = crate::audio_cache::epoch(&self.data_dir);
@@ -3781,6 +3830,7 @@ impl Backend {
             // here, past the first MiB. Its HLS segments play without one; the song
             // goes on from those, as does the rest of the session.
             if source == Source::VisionOs && buffer.refused() && !this.visionos_hls.swap(true, Ordering::Relaxed) {
+                this.file_recovery.refused(Instant::now());
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
             if buffer.refusal_told() {
@@ -3843,12 +3893,14 @@ impl Backend {
             shared.gives_way();
         }
         let exit = crate::proxy::exit();
+        let recovery = self.file_recovery.clone();
         shared.on_refused(move |for_good| {
             log::warn!("{id}: {source:?} {} its stream; trying the next source from now on", if for_good { "refused" } else { "broke off" });
             // Nor is a yt-dlp answer for it reused.
             runs.forget(&id);
             // visionOS's HLS, next in line, goes before its file once the song reopens.
             if source == Source::VisionOs && !hls.swap(true, Ordering::Relaxed) {
+                recovery.refused(Instant::now());
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
             let now = std::time::Instant::now();
@@ -3874,19 +3926,21 @@ impl Backend {
     }
 
     /// Resolves a fresh URL from the same source and format, for a download that got a 403.
-    fn refresher(&self, source: Source, video_id: &str, stream: &ResolvedStream) -> stream::Refresh {
+    fn refresher(&self, source: Source, video_id: &str, stream: &ResolvedStream, requested: Want) -> stream::Refresh {
         let (this, id) = (self.clone(), video_id.to_owned());
-        let (opus, size) = (stream.opus, stream.size);
+        let (opus, size, itag, drc) = (stream.opus, stream.size, stream.info.itag, stream.info.drc);
         let starts = stream.starts.as_deref().map(Arc::<[f64]>::from);
         Arc::new(move || {
             let (this, id, starts) = (this.clone(), id.clone(), starts.clone());
             Box::pin(async move {
-                let want = if opus { Want::Opus } else { Want::Aac };
+                let want = itag
+                    .map(|t| Want::Itag(u64::from(t)))
+                    .unwrap_or(if requested.is_playback() { requested } else if opus { Want::Opus } else { Want::Aac });
                 // A fresh one: not the yt-dlp answer that was refused.
                 this.ytdlp_runs.forget(&id);
                 let s = this.resolve_from(source, &id, want, &|| false).await?;
                 // The buffer is laid out for the format it started with.
-                anyhow::ensure!(s.opus == opus, "the stream changed format");
+                anyhow::ensure!(s.opus == opus && s.info.itag == itag && s.info.drc == drc, "the stream changed format");
                 // A podcast host may put other ads in, which makes another file.
                 anyhow::ensure!(s.size == size, "the stream changed size");
                 anyhow::ensure!(same_segments(source, starts.as_deref(), s.starts.as_deref()), "the stream changed segment boundaries");
@@ -3951,10 +4005,11 @@ impl Backend {
             let current = self.current.clone();
             Arc::new(move || current.lock().unwrap().as_ref().map(|(_, s)| s.clone())) as stream::Ahead
         });
+        let want = if format == crate::downloads::FileFormat::Best { Want::Best } else if opus { Want::Opus } else { Want::Aac };
         let mut tries = 0;
         let shared = loop {
             tries += 1;
-            let (source, s) = self.resolve(&t.id, if opus { Want::Opus } else { Want::Aac }, &|| false).await?;
+            let (source, s) = self.resolve(&t.id, want, &|| false).await?;
             log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
             let opus_only = format == crate::downloads::FileFormat::Opus && crate::downloads::opus_only();
             anyhow::ensure!(s.opus || !opus_only, "this song has no Opus stream, and downloads are set to skip it");
@@ -3963,7 +4018,7 @@ impl Backend {
             anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
             let shared = s.buffer(false);
             self.note_refusal(&shared, source, &t.id);
-            let refresh = Some(self.refresher(source, &t.id, &s));
+            let refresh = Some(self.refresher(source, &t.id, &s, want));
             stream::download_behind(self.http(), s.media, s.user_agent, shared.clone(), refresh, ahead.clone()).await;
             if let Some(done) = download_ended(&t.id, shared, tries)? {
                 break done;
@@ -3978,7 +4033,21 @@ impl Backend {
         let (duration_ms, loudness) = (shared.duration_ms, shared.loudness_db);
         let (t, cover) = self.as_saved(t).await;
         let id = t.id.clone();
-        let path = tokio::task::spawn_blocking(move || crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video, folder.as_ref())).await??;
+        let path = tokio::task::spawn_blocking(move || {
+            crate::downloads::save(
+                &t,
+                crate::downloads::SaveAudio {
+                    bytes: &audio,
+                    expected_codec: (want == Want::Best).then_some(if shared.opus { Codec::Opus } else { Codec::Aac }),
+                },
+                duration_ms,
+                loudness,
+                cover,
+                for_video,
+                folder.as_ref(),
+            )
+        })
+        .await??;
         // Downloaded now: that's what plays, and a copy kept on disk would only take room.
         crate::audio_cache::remove(&self.data_dir, &id);
         Ok((path, true))
@@ -4223,7 +4292,7 @@ impl Backend {
     /// waits for the solver it needs. Playback takes Opus where there is one (Premium's
     /// 774 at ~256 kbps, else 251); a download takes the format it's saved in.
     async fn resolve(&self, video_id: &str, want: Want, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<(Source, ResolvedStream)> {
-        let best = want != Want::Play;
+        let best = !want.is_playback();
         let hq = best || self.hq.load(Ordering::Relaxed);
         if best
             && !self.jsc.ready(Script::Web)
@@ -4233,6 +4302,66 @@ impl Backend {
         {
             log::warn!("solver warm-up failed: {e:#}");
         }
+        let wait_for_hq = self.wait_for_hq.load(Ordering::Relaxed) && PREFETCH_WANT.try_with(|_| ()).is_err();
+        let defer_solver = self.quality_history.lock().unwrap().deferred(self.api.epoch(), Instant::now());
+        let mut fallback = None;
+        if hq && !best {
+            match self.api.account() {
+                None => fallback = Some(Fallback::PremiumRequired),
+                Some(_) if self.known_not_premium() => fallback = Some(Fallback::PremiumRequired),
+                Some(_) if !self.jsc.ready(Script::Web) && defer_solver => {
+                    fallback = Some(Fallback::SolverDeferred);
+                    self.warm_signed_in();
+                }
+                Some(session) if !self.jsc.ready(Script::Web) && wait_for_hq => {
+                    // A new player takes around five seconds or more to prepare on a cold start.
+                    const HIGH_QUALITY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+                    fallback = wait_for_high_quality(HIGH_QUALITY_WAIT, async {
+                        if !self.is_premium(&session).await {
+                            return Err(self.premium_failure());
+                        }
+                        self.jsc.warm(&self.http(), Script::Web).await.map_err(|err| {
+                            log::warn!("solver warm-up failed: {err:#}");
+                            Fallback::SolverFailed
+                        })
+                    })
+                    .await
+                    .err();
+                    if fallback.is_none() {
+                        self.refresh_quality_prefetch(false);
+                    }
+                }
+                Some(_) if !self.jsc.ready(Script::Web) => {
+                    fallback = Some(Fallback::SolverPending);
+                    self.warm_signed_in();
+                }
+                Some(_) => {}
+            }
+        }
+        let (source, mut resolved) = self.resolve_ready(video_id, want, cancel, hq && fallback.is_none(), best).await?;
+        if source == Source::WebMusic && !best {
+            self.quality_history.lock().unwrap().observe(self.api.epoch(), video_id, resolved.info.high_quality(), Instant::now());
+            if !resolved.info.high_quality() {
+                fallback = Some(Fallback::HighQualityUnavailable);
+                if resolved.info.itag == Some(140)
+                    && !self.refused(video_id, Source::VisionOs)
+                    && let Ok(opus) = self.resolve_from(Source::VisionOs, video_id, Want::Opus, cancel).await
+                    && opus.opus
+                {
+                    resolved = opus;
+                    resolved.info.fallback = fallback;
+                    return Ok((Source::VisionOs, resolved));
+                }
+            }
+        } else if hq && !best && fallback.is_none() {
+            fallback = Some(Fallback::HighQualityFailed);
+        }
+        resolved.info.pending_high_quality = fallback == Some(Fallback::SolverPending);
+        resolved.info.fallback = resolved.info.fallback.or(fallback);
+        Ok((source, resolved))
+    }
+
+    async fn resolve_ready(&self, video_id: &str, want: Want, cancel: ytdlp::Cancel<'_>, hq: bool, best: bool) -> anyhow::Result<(Source, ResolvedStream)> {
         // High quality needs the signed-in player's solver. Until it's prepared (a new
         // install, a new player version: ~5 s or more), play standard quality at once.
         // Without Premium it's never prepared, and standard quality is all there is.
@@ -4268,6 +4397,17 @@ impl Backend {
         }
         // Downloads stay on the file stream: they're saved as the file it is.
         if !best && self.visionos_hls.load(Ordering::Relaxed) && !self.refused(video_id, Source::VisionOsHls) {
+            if self.file_recovery.using_hls()
+                && !self.refused(video_id, Source::VisionOs)
+                && self.file_recovery.take_probe(Instant::now())
+                && let Ok(file) = self.resolve_from(Source::VisionOs, video_id, want, cancel).await
+                && let stream::Media::File(url) = &file.media
+                && stream::file_tail_available(&self.http(), url, &file.user_agent, file.size).await
+            {
+                self.file_recovery.restored();
+                self.visionos_hls.store(false, Ordering::Relaxed);
+                return Ok((Source::VisionOs, file));
+            }
             match self.resolve_from(Source::VisionOsHls, video_id, Want::Aac, cancel).await {
                 Ok(s) => return Ok((Source::VisionOsHls, s)),
                 // The signed-in paths below take it.
@@ -4482,22 +4622,24 @@ impl Backend {
     /// The stream `want` takes from `source`: Opus can come from visionOS (251), the web
     /// player (Premium's 774 too) or, for a download, yt-dlp (251); HLS is AAC.
     async fn resolve_from(&self, source: Source, video_id: &str, want: Want, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<ResolvedStream> {
-        use crate::quality::{Codec, Origin, StreamInfo};
-        let plain = |s: innertube::Stream, ua: &str, origin: Origin| ResolvedStream {
-            info: StreamInfo::new(if s.opus { Codec::Opus } else { Codec::Aac }, Some(s.itag), crate::quality::kbps(s.size, s.duration_ms, s.bitrate), origin),
-            media: stream::Media::File(s.url),
-            starts: None,
-            size: s.size,
-            duration_ms: s.duration_ms,
-            user_agent: ua.to_owned(),
-            loudness_db: s.loudness_db,
-            opus: s.opus,
+        let plain = |mut s: innertube::Stream, ua: &str, origin: Origin| {
+            s.info.origin = origin;
+            ResolvedStream {
+                info: s.info,
+                media: stream::Media::File(s.url),
+                starts: None,
+                size: s.size,
+                duration_ms: s.duration_ms,
+                user_agent: ua.to_owned(),
+                loudness_db: s.loudness_db,
+                opus: s.opus,
+            }
         };
-        Ok(match source {
+        let mut resolved = match source {
             Source::VisionOs => plain(self.visionos_stream(video_id, want).await?, innertube::UA, Origin::Stream),
             Source::IosProducer => {
                 let vd = self.api.visitor_data(false).await?;
-                plain(innertube::ios_producer_audio_stream(&self.http(), video_id, &vd).await?, innertube::IOS_PRODUCER_UA, Origin::Stream)
+                plain(innertube::ios_producer_audio_stream(&self.http(), video_id, &vd, want).await?, innertube::IOS_PRODUCER_UA, Origin::Stream)
             }
             Source::VisionOsHls => {
                 let s = self.visionos_hls(video_id).await?;
@@ -4543,6 +4685,8 @@ impl Backend {
                     (Source::SafariHls, _) => ytdlp::Format::SafariHls,
                     // The TV player's Opus is visionOS's, which plays too.
                     (Source::Tv, Want::Play) | (_, Want::Opus) => ytdlp::Format::Opus,
+                    (_, Want::Best) => ytdlp::Format::BestFile,
+                    (_, Want::Play | Want::PlayAfter774) => ytdlp::Format::PlaybackFile,
                     _ => ytdlp::Format::File,
                 };
                 // yt-dlp takes seconds, and so does the wait for a TV stream: a run for the
@@ -4563,13 +4707,18 @@ impl Backend {
                     }
                 }).await?
             }
-        })
+        };
+        resolved.info = resolved.info.with_fallback(match source {
+            Source::VisionOsHls => Some(Fallback::HlsAfterFile),
+            Source::YtDlpAfterBotCheck | Source::SafariHls => Some(Fallback::BotCheck),
+            _ => None,
+        });
+        Ok(resolved)
     }
 
     /// A yt-dlp run for `video_id`'s stream in `format`, and when its URL stops working
     /// (Unix time, s), if it says.
     async fn run_ytdlp(&self, video_id: &str, format: ytdlp::Format, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<(ResolvedStream, Option<u64>)> {
-        use crate::quality::{Codec, Origin, StreamInfo};
         let asking_as = self.asking_as();
         let session = self.api.account().ok_or_else(|| anyhow::anyhow!("sign in to play this song"))?;
         let mut s = ytdlp::resolve(&self.http(), &self.data_dir, &session.cookie, video_id, format, cancel).await?;
@@ -4585,8 +4734,13 @@ impl Backend {
             } else {
                 self.listed.add(video_id, asking_as, std::mem::take(&mut s.videos), std::time::SystemTime::now());
                 // yt-dlp's JSON doesn't carry YouTube's loudness figure.
-                let codec = if s.opus { Codec::Opus } else { Codec::Aac };
-                let info = StreamInfo::new(codec, s.itag, crate::quality::kbps(s.size, s.duration_ms, s.bitrate), Origin::Stream);
+                let mut info = s.info;
+                if info.codec == Codec::Unknown {
+                    info.codec = if s.opus { Codec::Opus } else { Codec::Aac };
+                }
+                if info.kbps.is_none() {
+                    info.kbps = crate::quality::kbps(s.size, s.duration_ms, s.bitrate);
+                }
                 ResolvedStream { media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms, user_agent: s.user_agent, loudness_db: None, opus: s.opus, info }
             },
             expires,
@@ -4597,7 +4751,6 @@ impl Backend {
     /// URL stops working (Unix time, s), if it says. A song it fails on isn't asked of it
     /// again for a while, nor any once it's turned away or times out on a few in a row (`refused`).
     async fn run_tv(&self, video_id: &str, want: Want, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<(ResolvedStream, Option<u64>)> {
-        use crate::quality::{Codec, Origin, StreamInfo};
         let prepared = self.jsc.prepared(Script::Tv);
         // Prepared behind the song, which yt-dlp plays sooner than that's done.
         if prepared.as_ref().is_none_or(|(_, old)| *old) {
@@ -4628,7 +4781,8 @@ impl Backend {
         }
         let tv::Found { stream: s, user_agent, .. } = found?;
         let expires = ytdlp::expires(&s.url);
-        let info = StreamInfo::new(if s.opus { Codec::Opus } else { Codec::Aac }, Some(s.itag), crate::quality::kbps(s.size, s.duration_ms, s.bitrate), Origin::Stream);
+        let mut info = s.info;
+        info.origin = Origin::Stream;
         Ok((ResolvedStream { media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms, user_agent: user_agent.to_owned(), loudness_db: s.loudness_db, opus: s.opus, info }, expires))
     }
 
@@ -4684,20 +4838,34 @@ impl Backend {
             let script = if premium { Script::Web } else { Script::Tv };
             if let Err(e) = this.jsc.warm(&this.http(), script).await {
                 log::warn!("solver warm-up failed: {e:#}");
+            } else if premium {
+                this.refresh_quality_prefetch(false);
             }
         });
+    }
+
+    async fn warm_solver(&self) {
+        match self.jsc.warm(&self.http(), Script::Web).await {
+            Ok(()) => self.refresh_quality_prefetch(false),
+            Err(_) => log::warn!("solver warm-up failed"),
+        }
     }
 
     /// The Premium check has answered, and the account doesn't have it. Doesn't ask or
     /// wait: while a check is running, it's not known yet.
     fn known_not_premium(&self) -> bool {
-        !self.music_premium.load(Ordering::Relaxed) && self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)))
+        !self.music_premium.load(Ordering::Relaxed)
+            && self.premium.try_lock().is_ok_and(|p| p.epoch == self.api.epoch() && matches!(p.verdict, PremiumVerdict::Confirmed(false, _)))
+    }
+
+    fn premium_failure(&self) -> Fallback {
+        if self.known_not_premium() { Fallback::PremiumRequired } else { Fallback::PremiumCheckFailed }
     }
 
     /// [`Self::known_not_premium`], for the sign-in and channel of `epoch` only. A switch
     /// changes the epoch before it forgets the old account's answer.
     fn not_premium_as_of(&self, epoch: u64) -> bool {
-        !self.music_premium.load(Ordering::Relaxed) && self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)) && self.api.epoch() == epoch)
+        self.api.epoch() == epoch && self.known_not_premium()
     }
 
     /// Premium accounts can stream signed-in web player URLs without a PO token. With
@@ -4705,37 +4873,60 @@ impl Backend {
     /// without asking; should YouTube refuse a stream after all, the song plays from the
     /// next source in line (`note_refusal`).
     async fn is_premium(&self, session: &webmusic::Session) -> bool {
-        self.premium_answer(session).await == Some(true)
+        if self.music_premium.load(Ordering::Relaxed) {
+            return true;
+        }
+        let (eligible, retry) = self.premium_value(session).await;
+        if let Some((epoch, at)) = retry {
+            let this = self.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep_until(at.into()).await;
+                if this.api.epoch() == epoch
+                    && let Some(session) = this.api.account()
+                    && this.premium_value(&session).await.0
+                    && this.api.epoch() == epoch
+                {
+                    this.warm_solver().await;
+                }
+            });
+        }
+        eligible
+    }
+
+    async fn premium_value(&self, session: &webmusic::Session) -> (bool, Option<(u64, Instant)>) {
+        let mut premium = self.premium.lock().await;
+        let epoch = self.api.epoch();
+        let Some(active) = self.api.account().filter(|s| s.same_login(session) && s.channel() == session.channel()) else {
+            return (false, None);
+        };
+        if premium.epoch != epoch {
+            *premium = PremiumState::new(epoch, None);
+        }
+        if let Some(value) = premium.cached(Instant::now()) {
+            return (value, None);
+        }
+        let result = active.premium(&self.http()).await.map(|from| from.is_some());
+        if self.api.epoch() != epoch {
+            return (false, None);
+        }
+        self.api.keep(&active, active.take_replaced().iter().map(String::as_str));
+        match result {
+            Ok(p) => {
+                premium.observe(p, Instant::now());
+                log::info!("account has Premium: {p}; retry scheduled={}", premium.retry_at().is_some());
+                (p, premium.retry_at().map(|at| (epoch, at)))
+            }
+            Err(_) => {
+                log::warn!("Premium check failed");
+                premium.verdict = PremiumVerdict::NetworkError(Instant::now());
+                (false, None)
+            }
+        }
     }
 
     /// [`Self::is_premium`], or `None` when the check failed, now or minutes ago.
     async fn premium_answer(&self, session: &webmusic::Session) -> Option<bool> {
-        const PREMIUM_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
-        if self.music_premium.load(Ordering::Relaxed) {
-            return Some(true);
-        }
-        let mut premium = self.premium.lock().await;
-        match *premium {
-            Ok(p) => return Some(p),
-            Err(Some(at)) if at.elapsed() < PREMIUM_RETRY => return None,
-            Err(_) => {}
-        }
-        match session.premium(&self.http()).await {
-            Ok(from) => {
-                match from {
-                    Some(webmusic::PremiumFrom::YouTube) => log::info!("account has Premium: true (YouTube Premium)"),
-                    Some(webmusic::PremiumFrom::Music) => log::info!("account has Premium: true (YouTube Music Premium)"),
-                    None => log::info!("account has Premium: false"),
-                }
-                *premium = Ok(from.is_some());
-                Some(from.is_some())
-            }
-            Err(e) => {
-                log::warn!("Premium check failed: {e:#}");
-                *premium = Err(Some(std::time::Instant::now()));
-                None
-            }
-        }
+        if self.is_premium(session).await { Some(true) } else { self.known_not_premium().then_some(false) }
     }
 
     async fn visionos_hls(&self, video_id: &str) -> anyhow::Result<innertube::HlsStream> {
@@ -4784,6 +4975,24 @@ impl Backend {
             let next = prefetched.take();
             drop(prefetched);
             self.drop_next(next);
+        }
+    }
+
+    pub fn set_wait_for_high_quality(&self, on: bool) {
+        self.wait_for_hq.store(on, Ordering::Relaxed);
+    }
+
+    fn refresh_quality_prefetch(&self, newly_enabled: bool) {
+        if !self.hq.load(Ordering::Relaxed) {
+            return;
+        }
+        let old = self.prefetched.lock().unwrap().take_if(|(_, s)| {
+            s.info().is_some_and(|info| upgradeable_prefetch(info, newly_enabled, self.audio.status.near_handoff()))
+        });
+        if let Some((_, stream)) = old {
+            self.cancel_if_not_current(&stream);
+            let _ = self.tx.send(Resp::RefreshQualityPrefetch);
+            self.wake();
         }
     }
 
@@ -4917,8 +5126,8 @@ pub(crate) fn reports_plays() -> bool {
     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Source {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
     VisionOs,
     /// The visionOS player's HLS segments: where its file URLs are cut off at 1 MiB.
     VisionOsHls,
@@ -5482,7 +5691,7 @@ async fn keep_own(part: Removed, looked: stream::Looked, format: crate::download
             Ok(std::fs::read(original)?)
         });
         let audio = to_mp3(&track.id, read.await??).await?;
-        return tokio::task::spawn_blocking(move || crate::downloads::save(&track, &audio, duration_ms, None, cover, for_video, folder.as_ref())).await?;
+        return tokio::task::spawn_blocking(move || crate::downloads::save(&track, crate::downloads::SaveAudio { bytes: &audio, expected_codec: None }, duration_ms, None, cover, for_video, folder.as_ref())).await?;
     }
     let mut converted = None;
     if format == crate::downloads::FileFormat::Mp3 && looked.codec != crate::quality::Codec::Mp3 {
@@ -6431,7 +6640,7 @@ enum Found {
     Saved(Arc<Shared>),
     /// At one of the user's own sources, its download under way.
     Own(Arc<Shared>),
-    Url(Source, ResolvedStream),
+    Url(Source, Box<ResolvedStream>),
 }
 
 #[derive(Clone)]
@@ -10172,4 +10381,414 @@ mod own_source_tests {
         assert!(file.cancelled());
     }
 
+}
+
+const PREMIUM_LOGIN_GRACE: Duration = Duration::from_secs(30);
+const PREMIUM_FALSE_RETRY: Duration = Duration::from_secs(5);
+const PREMIUM_TRUE_TTL: Duration = Duration::from_secs(30 * 60);
+const PREMIUM_ERROR_RETRY: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+enum PremiumVerdict {
+    #[default]
+    Unknown,
+    Confirmed(bool, Instant),
+    RetryFalse(Instant),
+    NetworkError(Instant),
+}
+
+#[derive(Default)]
+struct PremiumState {
+    epoch: u64,
+    signed_in_at: Option<Instant>,
+    verdict: PremiumVerdict,
+    last_confirmed: Option<bool>,
+    used_false_retry: bool,
+}
+
+impl PremiumState {
+    fn new(epoch: u64, signed_in_at: Option<Instant>) -> Self {
+        Self { epoch, signed_in_at, ..Self::default() }
+    }
+
+    fn cached(&self, now: Instant) -> Option<bool> {
+        match self.verdict {
+            PremiumVerdict::Confirmed(false, _) => Some(false),
+            PremiumVerdict::Confirmed(true, at) if now.duration_since(at) < PREMIUM_TRUE_TTL => Some(true),
+            PremiumVerdict::RetryFalse(at) if now < at => Some(false),
+            PremiumVerdict::NetworkError(at) if now.duration_since(at) < PREMIUM_ERROR_RETRY => Some(false),
+            _ => None,
+        }
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        match self.verdict {
+            PremiumVerdict::RetryFalse(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn observe(&mut self, eligible: bool, now: Instant) {
+        let recent = self.signed_in_at.is_some_and(|at| now.duration_since(at) < PREMIUM_LOGIN_GRACE);
+        if !eligible && !self.used_false_retry && (recent || self.last_confirmed == Some(true)) {
+            self.used_false_retry = true;
+            self.verdict = PremiumVerdict::RetryFalse(now + PREMIUM_FALSE_RETRY);
+        } else {
+            self.verdict = PremiumVerdict::Confirmed(eligible, now);
+            self.last_confirmed = Some(eligible);
+            if eligible {
+                self.used_false_retry = false;
+            }
+        }
+    }
+}
+
+// Repeated standard-only responses stop delaying the first sample on a cold solver.
+// The account change, a high-quality reply or the cooldown lets it wait again.
+const MISSING_HIGH_QUALITY_LIMIT: u8 = 5;
+const MISSING_HIGH_QUALITY_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+struct QualityHistory {
+    epoch: u64,
+    misses: u8,
+    last_video: String,
+    until: Option<Instant>,
+}
+
+impl QualityHistory {
+    fn deferred(&self, epoch: u64, now: Instant) -> bool {
+        self.epoch == epoch && self.until.is_some_and(|at| now < at)
+    }
+
+    fn observe(&mut self, epoch: u64, video_id: &str, high_quality: bool, now: Instant) {
+        if self.epoch != epoch || self.until.is_some_and(|at| now >= at) || high_quality {
+            *self = Self { epoch, ..Self::default() };
+        }
+        if high_quality || self.last_video == video_id || self.deferred(epoch, now) {
+            return;
+        }
+        self.last_video = video_id.to_owned();
+        self.misses += 1;
+        if self.misses == MISSING_HIGH_QUALITY_LIMIT {
+            self.until = Some(now + MISSING_HIGH_QUALITY_COOLDOWN);
+            log::info!("five standard-only WebMusic tracks; deferring cold solver waits for 30 minutes");
+        }
+    }
+}
+
+async fn wait_for_high_quality(
+    limit: std::time::Duration,
+    prepare: impl std::future::Future<Output = Result<(), Fallback>>,
+) -> Result<(), Fallback> {
+    tokio::time::timeout(limit, prepare).await.unwrap_or(Err(Fallback::SolverTimedOut))
+}
+
+fn decode_playback(
+    shared: &Arc<Shared>,
+    seekable: bool,
+    alternative: impl FnOnce() -> anyhow::Result<Arc<Shared>>,
+) -> anyhow::Result<(crate::audio::TrackDecoder, Arc<Shared>)> {
+    match stream::decoder(shared.clone(), seekable) {
+        Ok(decoder) => Ok((decoder, shared.clone())),
+        Err(_) if shared.info().is_some_and(|i| i.itag == Some(774) && i.origin == Origin::Premium) && shared.failure().is_none() => {
+            let opened = alternative()?;
+            match stream::decoder(opened.clone(), seekable) {
+                Ok(decoder) => Ok((decoder, opened)),
+                Err(e) => {
+                    opened.cancel();
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// A CDN refusal can outlast many songs. Try once per interval, even when prefetch
+// and foreground playback resolve concurrently.
+const FILE_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+struct FileRecovery(std::sync::Mutex<Option<Instant>>);
+
+impl FileRecovery {
+    fn using_hls(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    fn refused(&self, now: Instant) -> bool {
+        let mut retry = self.0.lock().unwrap();
+        if retry.is_some() {
+            return false;
+        }
+        *retry = Some(now + FILE_RETRY_INTERVAL);
+        true
+    }
+
+    fn take_probe(&self, now: Instant) -> bool {
+        let mut retry = self.0.lock().unwrap();
+        if retry.is_none_or(|at| now < at) {
+            return false;
+        }
+        *retry = Some(now + FILE_RETRY_INTERVAL);
+        true
+    }
+
+    fn restored(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+fn upgradeable_prefetch(info: &StreamInfo, newly_enabled: bool, near_handoff: bool) -> bool {
+    !near_handoff
+        && !info.high_quality()
+        && matches!(info.origin, Origin::Stream | Origin::Premium)
+        && (newly_enabled || info.pending_high_quality)
+}
+
+#[cfg(test)]
+mod personal_quality_tests {
+    use super::*;
+
+    #[test]
+    fn recent_sign_in_rechecks_false_once() {
+        let now = Instant::now();
+        let mut state = PremiumState::new(1, Some(now));
+        assert_eq!(state.cached(now), None);
+        state.observe(false, now);
+        assert_eq!(state.cached(now), Some(false));
+        let retry = state.retry_at().unwrap();
+        assert_eq!(retry - now, PREMIUM_FALSE_RETRY);
+        assert_eq!(state.cached(retry), None);
+        state.observe(false, retry);
+        assert_eq!(state.retry_at(), None);
+        assert_eq!(state.cached(retry + PREMIUM_TRUE_TTL), Some(false));
+    }
+
+    #[test]
+    fn an_expiring_premium_confirmation_is_rechecked_after_a_false_reply() {
+        let now = Instant::now();
+        let mut state = PremiumState::new(1, None);
+        state.observe(true, now);
+        assert_eq!(state.cached(now), Some(true));
+        let expired = now + PREMIUM_TRUE_TTL;
+        assert_eq!(state.cached(expired), None);
+        state.observe(false, expired);
+        assert_eq!(state.retry_at(), Some(expired + PREMIUM_FALSE_RETRY));
+        state.observe(true, expired + PREMIUM_FALSE_RETRY);
+        assert_eq!(state.cached(expired + PREMIUM_FALSE_RETRY), Some(true));
+        let mut other = PremiumState::new(2, None);
+        other.observe(false, expired);
+        assert_eq!(other.retry_at(), None);
+    }
+
+    #[test]
+    fn five_distinct_standard_responses_defer_cold_waits_temporarily() {
+        let now = Instant::now();
+        let mut history = QualityHistory::default();
+        for id in ["a", "a", "b", "c", "d"] {
+            history.observe(1, id, false, now);
+        }
+        assert!(!history.deferred(1, now));
+        history.observe(1, "e", false, now);
+        assert!(history.deferred(1, now));
+        assert!(!history.deferred(2, now));
+        assert!(!history.deferred(1, now + MISSING_HIGH_QUALITY_COOLDOWN));
+        history.observe(1, "hq", true, now);
+        assert!(!history.deferred(1, now));
+    }
+
+    #[test]
+    fn a_file_refusal_allows_only_one_probe_per_interval() {
+        let recovery = FileRecovery::default();
+        let now = Instant::now();
+        assert!(!recovery.using_hls());
+        assert!(!recovery.take_probe(now));
+        assert!(recovery.refused(now));
+        assert!(!recovery.take_probe(now + FILE_RETRY_INTERVAL - Duration::from_secs(1)));
+        assert!(recovery.take_probe(now + FILE_RETRY_INTERVAL));
+        assert!(!recovery.take_probe(now + FILE_RETRY_INTERVAL));
+        assert!(recovery.using_hls());
+        assert!(recovery.take_probe(now + FILE_RETRY_INTERVAL * 2));
+        recovery.restored();
+        assert!(!recovery.using_hls());
+    }
+
+    #[test]
+    fn damaged_774_opens_the_next_playable_format() {
+        let info = StreamInfo::new(Codec::Opus, Some(774), Some(256), Origin::Premium);
+        let damaged = Shared::from_bytes(vec![0x1a, 0x45, 0xdf, 0xa3, 0], 1000, None);
+        damaged.set_info(info);
+        assert!(stream::decoder(damaged.clone(), false).is_err());
+        let fallback = StreamInfo::new(Codec::Opus, Some(251), Some(130), Origin::Premium)
+            .with_fallback(Some(Fallback::HighQualityDecodeFailed));
+        let clean = Shared::from_bytes(include_bytes!("testdata/opus.webm").to_vec(), 1000, None);
+        clean.set_info(fallback);
+        let (mut decoder, opened) = decode_playback(&damaged, false, || Ok(clean.clone())).unwrap();
+        assert!(Arc::ptr_eq(&opened, &clean));
+        assert_eq!(opened.info().and_then(|i| i.fallback), Some(Fallback::HighQualityDecodeFailed));
+        assert!(decoder.next().is_some());
+    }
+
+    #[tokio::test]
+    async fn selecting_another_song_interrupts_a_quality_wait() {
+        let status = crate::audio::AudioStatus::default();
+        status.want_generation(1);
+        let change = async {
+            tokio::task::yield_now().await;
+            status.want_generation(2);
+        };
+        let wait = async {
+            tokio::select! {
+                () = status.wait_for_generation_change(1) => true,
+                _ = wait_for_high_quality(std::time::Duration::from_secs(10), std::future::pending()) => false,
+            }
+        };
+        let (cancelled, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async { tokio::join!(wait, change) }).await.unwrap();
+        assert!(cancelled);
+    }
+
+    #[test]
+    #[ignore]
+    fn best_available_download_saves_and_reuses_a_playable_file() {
+        use crate::downloads::{self, FileFormat, FileLyrics};
+        let dir = PathBuf::from(std::env::var_os("YTM_AUDIO_AUDIT_SCRATCH").expect("a separate downloads folder"));
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        // Keep the Opus-only preference on to verify that it applies only to the Opus preset.
+        downloads::init(&dir, music.to_str().unwrap(), "Aeri", false, FileLyrics::Off, FileFormat::Best, true);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (events, _received) = crossbeam_channel::unbounded();
+        let audio = crate::audio::spawn(0.0, false, crate::destination::Destination::default(), events, || {});
+        let backend = Backend::new(dir, tx, audio, Arc::new(|| {})).unwrap();
+        let track = Track { id: "dQw4w9WgXcQ".to_owned(), title: "Best available test".to_owned(), plays: Some(0), ..Track::default() };
+        backend.rt.block_on(async {
+            let (path, created) = backend.download(&track, None, false, None, &|| false).await.unwrap();
+            assert!(created);
+            let shared = downloads::open(&track.id).unwrap();
+            assert!(stream::decoder(shared.clone(), true).unwrap().next().is_some());
+            let ext = if shared.opus { "opus" } else { "m4a" };
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some(ext));
+            let bytes = std::fs::read(&path).unwrap();
+            if shared.opus {
+                assert!(bytes.starts_with(b"OggS"));
+            } else {
+                assert_eq!(&bytes[4..8], b"ftyp");
+            }
+            downloads::set_format(FileFormat::Aac);
+            assert_eq!(backend.download(&track, None, false, None, &|| false).await.unwrap(), (path, false));
+            println!("audit Best available: .{ext}, decoded and reused after changing the download preset");
+        });
+    }
+
+    /// Run with a list of public video IDs and an optional existing account profile.
+    /// The profile is only read. Solver data stays in a separate scratch folder.
+    #[tokio::test]
+    #[ignore]
+    async fn audio_quality_audit_live() {
+        use rodio::Source as _;
+        let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
+        let ids = std::env::var("YTM_AUDIO_AUDIT_IDS").expect("public video IDs for the audit");
+        let profile = std::env::var_os("YTM_AUDIO_AUDIT_PROFILE").map(PathBuf::from);
+        let session = profile.map(|dir| webmusic::Session::saved_for_audio_audit(&dir).expect("the requested audit profile is signed in"));
+        let scratch = PathBuf::from(std::env::var_os("YTM_AUDIO_AUDIT_SCRATCH").expect("a separate solver cache"));
+        let solver = jsc::Solver::new(&scratch);
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().unwrap();
+        let api = ytmapi::Api::new(&scratch);
+        let premium = match &session {
+            Some(session) => session.premium(&http).await.ok().flatten().is_some(),
+            None => false,
+        };
+        let use_hq = std::env::var_os("YTM_AUDIO_AUDIT_STANDARD").is_none() && premium;
+        let ios = std::env::var("YTM_AUDIO_AUDIT_CLIENT").as_deref() == Ok("ios-producer");
+        println!("audit premium={premium} use_hq={use_hq}");
+        for id in ids.split(',').map(str::trim).filter(|id| id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))) {
+            let began = Instant::now();
+            let stream = if ios {
+                match api.visitor_data(false).await {
+                    Ok(vd) => innertube::ios_producer_audio_stream(&http, id, &vd, Want::Play).await.ok().map(|s| (s, innertube::IOS_PRODUCER_UA, "IosProducer")),
+                    Err(_) => None,
+                }
+            } else if use_hq {
+                match session.as_ref().unwrap().audio_stream(&http, &solver, id, Want::Play).await {
+                    Ok(webmusic::Audio::YouTube(s)) => Some((s, webmusic::UA, "WebMusic")),
+                    _ => None,
+                }
+            } else {
+                match api.visitor_data(false).await {
+                    Ok(vd) => innertube::audio_stream(&http, id, &vd, Want::Play).await.ok().map(|s| (s, innertube::UA, "VisionOs")),
+                    Err(_) => None,
+                }
+            };
+            let Some((s, ua, source)) = stream else {
+                println!("audit {id}: no playable file");
+                continue;
+            };
+            let shared = Shared::new(s.size, s.duration_ms, s.loudness_db, s.opus, false);
+            shared.set_info(s.info.clone());
+            let download = tokio::spawn(stream::download(http.clone(), stream::Media::File(s.url), ua.to_owned(), shared.clone(), None));
+            let opened = shared.clone();
+            let pcm = tokio::task::spawn_blocking(move || {
+                let decoder = stream::decoder(opened, false).ok()?;
+                let ready_ms = began.elapsed().as_millis();
+                let limit = decoder.sample_rate().get() as usize * decoder.channels().get() as usize * 12;
+                let (mut peak, mut over_full_scale) = (0.0f32, 0u64);
+                for sample in decoder.take(limit) {
+                    let a = sample.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    if a > 1.0 {
+                        over_full_scale += 1;
+                    }
+                }
+                Some((ready_ms, peak, over_full_scale))
+            })
+            .await
+            .unwrap();
+            shared.cancel();
+            let _ = download.await;
+            if let Some((ready_ms, peak, over_full_scale)) = pcm {
+                println!(
+                    "audit {id} {source}: itag={:?} codec={:?} kbps={:?} est={} drc={} loudness={:?} peak={peak:.5} over_full_scale={over_full_scale} decoder_ready_ms={ready_ms}",
+                    s.info.itag, s.info.codec, s.info.kbps, s.info.bitrate_estimated, s.info.drc, s.loudness_db
+                );
+            } else {
+                println!("audit {id} {source}: decoder failed itag={:?}", s.info.itag);
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_preserves_hls_and_retry_metadata() {
+        let standard = StreamInfo::new(Codec::Aac, Some(234), None, Origin::Stream)
+            .with_fallback(Some(Fallback::HlsAfterFile));
+        assert_eq!(standard.fallback.or(Some(Fallback::SolverTimedOut)), Some(Fallback::HlsAfterFile));
+    }
+
+    #[tokio::test]
+    async fn a_cold_solver_times_out_and_leaves_the_reason_on_the_standard_stream() {
+        let fallback = wait_for_high_quality(Duration::ZERO, std::future::pending()).await.err();
+        assert_eq!(fallback, Some(Fallback::SolverTimedOut));
+    }
+
+    #[test]
+    fn only_replace_a_standard_prefetch_that_has_time_to_upgrade() {
+        let standard = StreamInfo::new(Codec::Opus, Some(251), Some(130), Origin::Stream);
+        assert!(upgradeable_prefetch(&standard, true, false));
+        assert!(!upgradeable_prefetch(&standard, true, true));
+        assert!(!upgradeable_prefetch(&standard, false, false));
+        let mut cold = standard.clone();
+        cold.fallback = Some(Fallback::SolverPending);
+        cold.pending_high_quality = true;
+        assert!(upgradeable_prefetch(&cold, false, false));
+        assert!(!upgradeable_prefetch(&cold, false, true));
+        let mut hq = cold.clone();
+        hq.itag = Some(774);
+        assert!(!upgradeable_prefetch(&hq, true, false));
+        let mut dl = cold;
+        dl.origin = Origin::Downloaded { ext: "opus".into() };
+        assert!(!upgradeable_prefetch(&dl, true, false));
+    }
 }

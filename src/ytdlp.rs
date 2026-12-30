@@ -102,12 +102,50 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 pub enum Format {
     /// The AAC file (140).
     File,
+    PlaybackFile,
+    BestFile,
     /// The Opus file (251), for a download saved as .opus; the AAC file where there's none.
     Opus,
     SafariHls,
 }
 
+fn file_selector(format: Format) -> String {
+    match format {
+        // Keep the historical download selection and container.
+        Format::Opus => "251/140/bestaudio".into(),
+        Format::File => "140/bestaudio[ext=m4a]".to_owned(),
+        Format::PlaybackFile | Format::BestFile => {
+            let itags: &[u64] = if format == Format::BestFile { &[774, 141, 251, 140] } else { &[251, 140] };
+            ["[language_preference>=10]", "[language_preference>0]", ""]
+                .into_iter()
+                .flat_map(|language| {
+                    itags.iter().flat_map(move |itag| {
+                        // Suffixed IDs include language tracks and the optional DRC variant.
+                        [r#"[format_id!~="-drc(?:-|$)"]"#, ""].map(|drc| format!("bestaudio[format_id~=\"^{itag}(?:-|$)\"]{language}{drc}"))
+                    })
+                })
+                .chain((format == Format::PlaybackFile).then(|| "bestaudio[ext=m4a]".to_owned()))
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+        Format::SafariHls => unreachable!("HLS uses a separate selector"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn playback_selector_prefers_opus_in_each_language_group() {
+    let play = file_selector(Format::PlaybackFile);
+    let choices = play.split('/').collect::<Vec<_>>();
+    assert!(choices[0].contains("^251") && choices[0].contains("language_preference>=10"));
+    assert!(choices[2].contains("^140") && choices[2].contains("language_preference>=10"));
+    assert!(choices[4].contains("^251") && choices[4].contains("language_preference>0"));
+    assert!(choices[8].contains("^251") && !choices[8].contains("language_preference"));
+    assert_eq!(file_selector(Format::File), "140/bestaudio[ext=m4a]");
+}
+
 pub struct Stream {
+    pub info: crate::quality::StreamInfo,
     pub url: String,
     pub size: u64,
     pub duration_ms: u64,
@@ -713,7 +751,7 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
                 pause(wait, cancel).await?;
             }
         }
-        Format::File | Format::Opus => wait_for_file(http, &s.url, &s.user_agent, s.available_at, cancel).await?,
+        Format::File | Format::Opus | Format::BestFile | Format::PlaybackFile => wait_for_file(http, &s.url, &s.user_agent, s.available_at, cancel).await?,
     }
     // The range downloader needs the exact size; yt-dlp sometimes only estimates it.
     if format != Format::SafariHls && s.size == 0 {
@@ -756,7 +794,7 @@ fn extractor_args(format: Format, version: Option<&str>) -> String {
         _ => "default",
     };
     match format {
-        Format::File | Format::Opus => format!("youtube:player_js_variant={variant}"),
+        Format::File | Format::Opus | Format::BestFile | Format::PlaybackFile => format!("youtube:player_js_variant={variant}"),
         Format::SafariHls => format!("youtube:player_client=web_safari;player_js_variant={variant}"),
     }
 }
@@ -1011,15 +1049,36 @@ fn run(bin: &Path, version: Option<&str>, ask: &Ask, in_place: RwLockReadGuard<'
             (f.len() >= 7 && f[0].trim_start_matches('.').eq_ignore_ascii_case("youtube.com")).then(|| format!("{}={}; Domain=.youtube.com", f[5], f[6]))
         })
         .collect();
+    let format_id = v["format_id"].as_str().unwrap_or_default();
+    let mut id = format_id.split('-');
+    let itag: Option<u32> = id.next().and_then(|itag| itag.parse().ok());
+    let drc = id.any(|suffix| suffix == "drc");
+    let size = v["filesize"].as_u64().unwrap_or(0);
+    let duration_ms = v["duration"].as_f64().map_or(0, |d| (d * 1000.0) as u64);
+    // The extractor may estimate `abr` from the manifest or the file size.
+    let kbps = v["abr"]
+        .as_f64()
+        .filter(|&k| k > 0.0)
+        .map(|k| k.round().min(u32::MAX as f64) as u32)
+        .or_else(|| crate::quality::kbps(v["filesize_approx"].as_u64().unwrap_or(size), duration_ms, None));
+    let mut info = crate::quality::StreamInfo::new(
+        crate::quality::Codec::from_format(itag, v["acodec"].as_str().unwrap_or_default()),
+        itag,
+        kbps,
+        crate::quality::Origin::Stream,
+    );
+    info.drc = drc;
+    info.bitrate_estimated = true;
     Ok(Stream {
+        info,
         replaced,
         url: v["url"].as_str().ok_or_else(|| anyhow::anyhow!("yt-dlp returned no URL"))?.to_owned(),
-        size: v["filesize"].as_u64().unwrap_or(0),
-        duration_ms: v["duration"].as_f64().map_or(0, |d| (d * 1000.0) as u64),
+        size,
+        duration_ms,
         user_agent: v["http_headers"]["User-Agent"].as_str().unwrap_or_default().to_owned(),
         available_at: v["available_at"].as_f64(),
         opus: is_opus(&v),
-        itag: v["format_id"].as_str().and_then(|f| f.split('-').next()?.parse().ok()),
+        itag,
         bitrate: v["abr"].as_f64().or(v["tbr"].as_f64()).filter(|&k| k > 0.0).map(|k| (k * 1000.0) as u64),
         videos: videos(&v),
     })
@@ -1032,6 +1091,7 @@ fn selector(format: Format) -> String {
     const AAC: &str = "140/bestaudio[ext=m4a]";
     match format {
         Format::File => AAC.to_owned(),
+        Format::PlaybackFile | Format::BestFile => file_selector(format),
         Format::Opus => format!("251/bestaudio[acodec=opus]/{AAC}"),
         Format::SafariHls => {
             // The smallest video rendition with AAC-LC. Lower ones use HE-AAC. `worst` would
