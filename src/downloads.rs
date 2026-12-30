@@ -216,16 +216,19 @@ pub enum FileFormat {
     Opus,
     /// Converted to an .mp3 from YouTube's stream: plays everywhere, a step down in quality.
     Mp3,
+    /// Either supported codec, ranked by available quality.
+    Best,
 }
 
 impl FileFormat {
-    pub const ALL: [Self; 3] = [Self::Aac, Self::Opus, Self::Mp3];
+    pub const ALL: [Self; 4] = [Self::Aac, Self::Opus, Self::Mp3, Self::Best];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Aac => "aac",
             Self::Opus => "opus",
             Self::Mp3 => "mp3",
+            Self::Best => "best",
         }
     }
 
@@ -1526,18 +1529,26 @@ pub fn open(video_id: &str) -> Option<Arc<Shared>> {
 
 /// Write a downloaded song into the folder (`list`'s own, given one) and remember it.
 /// Returns the file. `stands_for`: the music video `t` is the song version of.
-pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>, cover: Option<Vec<u8>>, stands_for: Option<String>, list: Option<&ListFolder>) -> anyhow::Result<PathBuf> {
+pub fn save(t: &Track, audio: SaveAudio<'_>, duration_ms: u64, loudness_db: Option<f32>, cover: Option<Vec<u8>>, stands_for: Option<String>, list: Option<&ListFolder>) -> anyhow::Result<PathBuf> {
     let _staying = MOVING.read().unwrap_or_else(|e| e.into_inner());
     let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     // Saved again, a song of a list's folder goes back in it (it stays that list's).
     let place = place_for(t, list)?;
     // Opus comes as WebM, and is saved as Ogg, which other players and tag editors take.
+    let SaveAudio { bytes: audio, expected_codec } = audio;
     let given = Container::of_bytes(audio);
     let ogg = match given {
         Some(_) => None,
         None => crate::opus::webm_to_ogg(audio).inspect_err(|e| log::warn!("{}: kept as WebM, not Ogg: {e:#}", t.id)).ok(),
     };
     let container = given.or(ogg.as_ref().map(|_| Container::Opus));
+    if let Some(codec) = expected_codec {
+        use crate::quality::Codec;
+        anyhow::ensure!(
+            matches!((codec, container), (Codec::Aac, Some(Container::M4a)) | (Codec::Opus, Some(Container::Opus))),
+            "the download did not contain the selected audio format"
+        );
+    }
     let ext = container.map_or("webm", Container::ext);
     let audio = match ogg {
         Some(ogg) => ogg,
@@ -1794,6 +1805,12 @@ fn relist_index(index: &mut HashMap<String, Entry>, kept: &[String], lists: Opti
     }
     freed.sort();
     (freed, changed)
+}
+
+pub struct SaveAudio<'a> {
+    pub bytes: &'a [u8],
+    /// Best available requires the requested container. Older presets tolerate WebM.
+    pub expected_codec: Option<crate::quality::Codec>,
 }
 
 /// "Artists - Title", safe as a Windows file name.
@@ -2448,7 +2465,7 @@ pub fn save_original(t: &Track, original: &Path, duration_ms: u64, cover: Option
     if webm {
         // Opus as YouTube sends it: saved as that is, as a tagged .opus.
         anyhow::ensure!(size <= WHOLE_MOST, "too large a WebM file to save");
-        return save(t, &std::fs::read(original)?, duration_ms, None, cover, stands_for, list);
+        return save(t, SaveAudio { bytes: &std::fs::read(original)?, expected_codec: None }, duration_ms, None, cover, stands_for, list);
     }
     let Some(container) = container else { anyhow::bail!("not a kind of file that's saved") };
     let ext = container.ext();
@@ -2505,8 +2522,19 @@ pub fn save_original(t: &Track, original: &Path, duration_ms: u64, cover: Option
 
 #[cfg(test)]
 mod tests {
+    fn save(t: &Track, bytes: &[u8], duration_ms: u64, loudness_db: Option<f32>, cover: Option<Vec<u8>>, stands_for: Option<String>, list: Option<&ListFolder>) -> anyhow::Result<PathBuf> {
+        super::save(t, SaveAudio { bytes, expected_codec: None }, duration_ms, loudness_db, cover, stands_for, list)
+    }
+
     use super::*;
     use crate::model::Link;
+
+    #[test]
+    fn best_file_format_roundtrips_key() {
+        assert_eq!(FileFormat::Best.key(), "best");
+        assert_eq!(FileFormat::from_key("best"), FileFormat::Best);
+        assert!(FileFormat::ALL.contains(&FileFormat::Best));
+    }
 
     #[test]
     fn file_names_are_safe_on_windows() {
