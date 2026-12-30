@@ -35,6 +35,7 @@
           - "src/ui/{ab_loop,hook_preview,playback,queue,resume,seek_wheel,shuffle,sing,song_sound,volume_wheel}.rs"
           - assets/ejs/**
           - vendor/souvlaki/**
+          - vendor/rusty-opus/**
 
 "area: interface":
   - changed-files:

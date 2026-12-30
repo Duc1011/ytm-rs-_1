@@ -1,6 +1,5 @@
-//! A peak limiter on everything on its way to the device, for songs normalization turns
-//! up: their peaks would otherwise go past full scale and clip. Like Spotify's, it holds
-//! peaks at -1 dB and lets go over about 100 ms.
+//! A peak limiter on the way to the device. It protects full scale on the dry path and
+//! holds peaks at -1 dBFS when normalization or stereo effects can raise them.
 //!
 //! It looks a couple of milliseconds ahead (the output runs that much behind), so it's
 //! already turned down by the time a peak gets out. Below the ceiling it changes nothing,
@@ -12,13 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Peaks are held here: -1 dBFS, leaving room for the device's own resampling.
 const CEILING: f32 = 0.891;
+// Leave one float step at full scale so the protected frame stays strictly inside it.
+const FULL_SCALE: f32 = f32::from_bits(1.0_f32.to_bits() - 1);
 /// How far ahead it looks, in ms (and how far the output runs behind).
 pub const LOOKAHEAD_MS: u32 = 2;
 /// How quickly it lets go once the peaks have passed.
 const RELEASE_MS: f32 = 100.0;
 
 pub struct Limiter {
-    /// Off, it passes everything through, the same lookahead behind.
+    /// Normalization uses the lower ceiling. Otherwise only overshoots need protection.
     on: Arc<AtomicBool>,
     /// On as well before this frame: the stage before it turns peaks up (balance,
     /// crossfeed), and what it turned up is still in the lookahead after it stops.
@@ -34,12 +35,11 @@ pub struct Limiter {
     lookahead: u64,
     /// The loudest sample of the frame coming in.
     peak: f32,
-    /// Off, with nothing turned down: `peaks` isn't kept up (it's built again from `delay`
-    /// when it turns on), which saves a deque's work on every frame of every song.
     idle: bool,
-    gain: f32,
-    attack: f32,
-    release: f32,
+    gain: f64,
+    attack: f64,
+    release: f64,
+    frame_gain: f64,
 }
 
 impl Limiter {
@@ -47,8 +47,8 @@ impl Limiter {
         let channels = channels.max(1) as usize;
         let lookahead = (sample_rate as u64 * LOOKAHEAD_MS as u64 / 1000).max(2);
         // Down within the lookahead: after it, less than 0.3% of the way is left.
-        let attack = 1.0 - (-6.0 / (lookahead - 1) as f32).exp();
-        let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
+        let attack = 1.0 - (-6.0 / (lookahead - 1) as f64).exp();
+        let release = 1.0 - (-1000.0 / (f64::from(RELEASE_MS) * f64::from(sample_rate.max(1)))).exp();
         Self {
             on,
             boost_until: 0,
@@ -59,10 +59,11 @@ impl Limiter {
             frame: 0,
             lookahead,
             peak: 0.0,
-            idle: false,
+            idle: true,
             gain: 1.0,
             attack,
             release,
+            frame_gain: 1.0,
         }
     }
 
@@ -73,23 +74,36 @@ impl Limiter {
 
     /// One sample in (channel `channel` of the frame), the one from `LOOKAHEAD_MS`
     /// earlier out.
-    pub fn process(&mut self, s: f32, channel: usize) -> f32 {
-        // Turned on (or boosted) while idle: the peaks still in the lookahead, as if they'd
-        // been kept all along. At a frame's start, when `delay` holds whole frames.
-        if channel == 0 && self.idle && self.active() {
-            self.rebuild_peaks();
+    pub fn process(&mut self, s: f32, channel: usize, bypass: bool) -> (f32, bool) {
+        if channel == 0 {
+            if self.idle && !bypass && self.active() {
+                self.rebuild_peaks();
+            }
+            self.frame_gain = if bypass { 1.0 } else { self.gain };
+            if !bypass {
+                let peak = self.delay[self.at..self.at + self.channels].iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+                let ceiling = self.ceiling();
+                // A sudden peak may arrive before the attack has settled. Scale the
+                // whole frame together so one channel never clips or shifts the image.
+                if peak > ceiling {
+                    self.frame_gain = self.frame_gain.min(f64::from(ceiling.min(FULL_SCALE)) / f64::from(peak));
+                }
+            }
         }
-        // Off, it's still the same lookahead behind: dropping the delay would move the
-        // music 2 ms the moment it's turned on or off, and that's a click.
         let out = std::mem::replace(&mut self.delay[self.at], s);
         self.at = (self.at + 1) % self.delay.len();
-        if !self.idle {
-            self.peak = self.peak.max(s.abs());
-        }
+        self.peak = self.peak.max(s.abs());
         if channel + 1 >= self.channels {
-            self.end_frame();
+            self.end_frame(bypass);
         }
-        (out * self.gain).clamp(-1.0, 1.0)
+        // Keep the lookahead delay during bypass, so toggling it never drops frames.
+        // Clamp decoded overshoots at full scale without attenuating in-range samples.
+        let out = (f64::from(out) * self.frame_gain) as f32;
+        if bypass { (out.clamp(-1.0, 1.0), out.abs() > 1.0) } else { (out, false) }
+    }
+
+    fn ceiling(&self) -> f32 {
+        if self.active() { CEILING } else { 1.0 }
     }
 
     /// It may turn the music down for the frame coming in.
@@ -97,28 +111,33 @@ impl Limiter {
         self.frame < self.boost_until || self.on.load(Ordering::Relaxed)
     }
 
-    fn end_frame(&mut self) {
-        if self.idle {
-            self.frame += 1;
-            return;
-        }
+    fn end_frame(&mut self, bypass: bool) {
         let peak = std::mem::take(&mut self.peak);
+        if self.idle {
+            // Unprocessed PCM normally needs no peak queue. A float overshoot
+            // still gets a full lookahead even with normalization off.
+            if bypass || peak <= 1.0 {
+                self.frame += 1;
+                return;
+            }
+            self.idle = false;
+        }
         self.push_peak(self.frame, peak);
         while self.peaks.front().is_some_and(|&(f, _)| f + self.lookahead <= self.frame) {
             self.peaks.pop_front();
         }
         self.frame += 1;
-        let active = self.active();
         let loudest = self.peaks.front().map_or(0.0, |&(_, p)| p);
-        let want = if active && loudest > CEILING { CEILING / loudest } else { 1.0 };
+        let ceiling = self.ceiling();
+        let want = if !bypass && loudest > ceiling { f64::from(ceiling.min(FULL_SCALE)) / f64::from(loudest) } else { 1.0 };
         let k = if want < self.gain { self.attack } else { self.release };
-        let next = self.gain + (want - self.gain) * k;
-        // Letting go, f32 stops a hair short of 1 (about 1/7000 under, -0.001 dB, at
-        // 48 kHz), where a step no longer moves it: from there it's 1.
-        self.gain = if want == 1.0 && next == self.gain { 1.0 } else { next };
-        if !active && self.gain == 1.0 {
-            self.idle = true;
-            self.peaks.clear();
+        self.gain += (want - self.gain) * k;
+        if want == 1.0 && self.gain > 1.0 - 1e-6 {
+            self.gain = 1.0;
+            if bypass || !self.active() {
+                self.idle = true;
+                self.peaks.clear();
+            }
         }
     }
 
@@ -154,11 +173,21 @@ mod tests {
 
     /// Runs stereo frames of `f(i)` through, returning what comes out.
     fn run(l: &mut Limiter, frames: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {
-        (0..frames).flat_map(|i| [f(i), f(i)]).enumerate().map(|(n, s)| l.process(s, n % 2)).collect()
+        (0..frames).flat_map(|i| [f(i), f(i)]).enumerate().map(|(n, s)| l.process(s, n % 2, false).0).collect()
     }
 
     fn sine(i: usize, amp: f32) -> f32 {
         amp * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()
+    }
+
+    #[test]
+    fn bypass_hard_clips_overshoots_at_full_scale_only() {
+        let mut l = limiter(true);
+        let pattern = [1.2, -1.1, 0.99, -0.97];
+        let delay = 96 * 2;
+        let out: Vec<_> = pattern.into_iter().cycle().take(delay + pattern.len()).enumerate()
+            .map(|(n, s)| l.process(s, n % 2, true).0).skip(delay).collect();
+        assert_eq!(out, [1.0, -1.0, 0.99, -0.97]);
     }
 
     #[test]
@@ -201,7 +230,7 @@ mod tests {
                     l.boost();
                 }
                 let s = if i == 1_000 { 2.0 } else { 0.0 };
-                [l.process(s, 0), l.process(s, 1)]
+                [l.process(s, 0, false).0, l.process(s, 1, false).0]
             })
             .collect();
         let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -209,11 +238,31 @@ mod tests {
     }
 
     #[test]
+    fn in_range_pcm_is_unchanged_with_normalization_off() {
+        let mut l = limiter(false);
+        let out = run(&mut l, 4_800, |i| sine(i, 0.95));
+        assert_eq!(out[1_000 * 2], sine(1_000 - 96, 0.95));
+        assert!(out.iter().all(|s| s.abs() <= 0.95));
+    }
+
+    #[test]
+    fn overload_is_scaled_without_hard_clipping() {
+        let mut l = limiter(false);
+        let out = run(&mut l, 4_800, |i| sine(i, 1.2));
+        assert!(out.iter().all(|s| s.abs() < 1.0));
+        assert!(out.iter().any(|s| s.abs() > 0.98));
+        let mut l = limiter(false);
+        let out = run(&mut l, 400, |i| if i == 150 { 9.0 } else { 0.0 });
+        assert!(out[(150 + 96) * 2] > 0.99 && out[(150 + 96) * 2] < 1.0);
+        assert_eq!(out[(150 + 96) * 2], out[(150 + 96) * 2 + 1]);
+    }
+
+    #[test]
     fn turned_on_mid_song_it_covers_peaks_already_in_the_lookahead() {
         let on = Arc::new(AtomicBool::new(false));
         let mut l = Limiter::new(on.clone(), 48_000, 2);
-        // Off and loud: passed through (clipped), nothing tracked.
-        run(&mut l, 4_800, |i| sine(i, 2.0));
+        // Above the active ceiling but still within full scale.
+        run(&mut l, 4_800, |i| sine(i, 0.99));
         assert!(l.idle);
         on.store(true, Ordering::Relaxed);
         let out = run(&mut l, 4_800, |i| sine(i + 4_800, 2.0));
@@ -240,13 +289,5 @@ mod tests {
         for i in 0..6_000 - 96 {
             assert_eq!(out[(i + 96) * 2], sine(i, 0.8));
         }
-    }
-
-    #[test]
-    fn off_it_changes_nothing_but_clipping() {
-        let mut l = limiter(false);
-        let out = run(&mut l, 4_800, |i| sine(i, 0.95));
-        assert_eq!(out[1_000 * 2], sine(1_000 - 96, 0.95));
-        assert!(out.iter().all(|s| s.abs() <= 0.95));
     }
 }

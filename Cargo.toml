@@ -192,7 +192,12 @@ winresource = "0.1.31"
 # full window's size doesn't constrain where the mini player can go.
 # It also hears the X11 settings that come after it connects, and takes the cursor size
 # from them (#326): see the ytm-rs notes in vendor/winit/src/platform_impl/linux/x11/xdisplay.rs.
+# rusty-opus with the decoder's float output left unclamped, as libopus's is, so a loud
+# master's peaks past full scale reach the limiter and headroom rather than being clipped
+# inside the decoder: see the ytm-rs notes in vendor/rusty-opus/src/lib.rs. Only src/ and
+# the manifests are kept; the crate's tests, examples and benches stay upstream.
 [patch.crates-io]
 epaint = { path = "vendor/epaint" }
+rusty-opus = { path = "vendor/rusty-opus" }
 souvlaki = { path = "vendor/souvlaki" }
 winit = { path = "vendor/winit" }
