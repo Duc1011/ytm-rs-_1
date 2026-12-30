@@ -7,6 +7,43 @@ player-time-show-length = { $time }. Hiện độ dài bài hát
 # For screen readers, a song marked E: { $title } is its title.
 player-song-explicit = { $title }, Nhạy cảm
 
+# Codec, bitrate in kilobits per second, and decoder/output rates in kilohertz.
+player-audio-details = Chi tiết âm thanh
+player-audio-opus = Opus
+player-audio-aac = AAC
+player-audio-mp3 = MP3
+player-audio-flac = FLAC
+player-audio-alac = ALAC
+player-audio-wav = WAV
+player-audio-unknown = Không rõ
+player-audio-frequency = { $rate } kHz
+player-audio-resampled = { $from } → { $to }
+player-audio-resampled-through = { $from } → { $mixer } → { $to }
+player-audio-channels = { $channels } kênh
+player-audio-average-bitrate = { $rate } kbps (trung bình)
+player-audio-estimated-bitrate = ~{ $rate } kbps (ước tính)
+player-audio-detail-codec = Codec: { $codec }
+player-audio-detail-itag = Itag: { $itag }
+player-audio-detail-drc = Đang bật DRC của YouTube
+player-audio-detail-depth = Độ sâu bit: { $depth }-bit
+player-audio-detail-bitrate = Tốc độ bit: { $bitrate }
+player-audio-detail-decoded = Giải mã: { $rate } · { $channels }
+player-audio-detail-output = Đầu ra: { $rate }
+player-audio-detail-source = Nguồn: { $source }
+player-audio-detail-headroom = Headroom: { $gain }
+player-audio-detail-fallback = Dự phòng: { $reason }
+player-audio-fallback-file = Luồng tệp ngừng hoạt động. Đã chuyển sang HLS.
+player-audio-fallback-bot = YouTube yêu cầu xác minh. Đã dùng luồng dự phòng.
+player-audio-fallback-premium = Chất lượng cao yêu cầu YouTube Premium.
+player-audio-fallback-premium-check = Không thể kiểm tra YouTube Premium.
+player-audio-fallback-pending = Chất lượng cao vẫn đang chuẩn bị.
+player-audio-fallback-deferred = Phát ở chất lượng tiêu chuẩn sau khi các bài gần đây chỉ có chất lượng tiêu chuẩn.
+player-audio-fallback-timeout = Hết thời gian chờ chuẩn bị chất lượng cao.
+player-audio-fallback-solver = Không thể chuẩn bị chất lượng cao.
+player-audio-fallback-web = YouTube không thể mở luồng chất lượng cao.
+player-audio-fallback-decode = Không thể giải mã luồng Opus chất lượng cao. Đang phát định dạng tiếp theo.
+player-audio-fallback-unavailable = YouTube không có bản 256 kbps cho bài hát này.
+
 # From the interface-wide catalog (#228).
 player-full-screen = Toàn màn hình
 player-exit-full-screen = Thoát toàn màn hình
